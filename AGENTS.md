@@ -75,6 +75,7 @@ dotfiles/
 | ESP32 / Xtensa toolchain env | `home/.config/fish/conf.d/esp32.fish` + `home/.config/esp32/env.sh` (espup installs it but wires nothing — nobody sources `~/export-esp.sh`) |
 | Prompt | `home/.config/starship/starship.toml` (both shells) |
 | Git identity / signing | `home/.gitconfig` |
+| Git worktrees (`<repo>/.bare` + one folder per branch) | `home/.local/bin/git-wt` (`git wt clone/add/review/remove/convert`); fish shortcuts `wt wtd wtcd wtl wtr wtp` in `home/.config/fish/conf.d/worktrees.fish`; Pi's `/worktrees` in `home/.pi/agent/extensions/worktrees.ts` (opens new worktrees in a Rex tab running pi). All three go through `git wt`. Agents use the `worktrees` skill in `~/Projects/skills`. `worktree.useRelativePaths` is set in `home/.gitconfig`. Never convert this repo or the skills repo: stow and skill links point into them |
 | SSH config (1Password agent + compat) | **`dotfiles ssh`** — NOT committed (see `src/commands/ssh.ts`) |
 | Neovim plugin/keymap | `home/.config/nvim/` (init.lua; full config not vendored) |
 | Rex keys / actions / modes | `home/.config/rex/init.lua` (Lua; `require` siblings). Not watched — `rex config check`, then `rex config reload`. Runtime state is in `~/Library/Application Support/rex`, never here |

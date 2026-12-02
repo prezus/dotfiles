@@ -14,3 +14,7 @@
 	path = ~/.config/git/platform
 [gpg "ssh"]
 	allowedSignersFile = ~/.config/git/allowed_signers
+# Worktree <-> repo links are stored relative, so moving a repo folder keeps them
+# valid. Needs git 2.48+. See `git wt` (home/.local/bin/git-wt).
+[worktree]
+	useRelativePaths = true

@@ -15,6 +15,7 @@ repo `.gitignore`):
 | `agent/settings.json` | yes | provider/model/theme config |
 | `agent/themes/*.json` | yes | custom themes (e.g. `catppuccin-macchiato`) |
 | `agent/extensions/zed.ts` | yes | `/zed` command for opening the current project in Zed |
+| `agent/extensions/worktrees.ts` | yes | `/worktrees` menu over `git wt` (after dmmulroy's pi-worktrees) |
 | `agent/extensions/secret-guard.ts` | yes | ours — see [Guards](#guards) |
 | `agent/extensions/git-interceptor.ts`, `agent/extensions/pi-cloak/`, `agent/cloak.json` | yes | vendored from dmmulroy/.dotfiles — see [Guards](#guards) |
 | `agent/skills` | no — **symlink** | → `~/.agents/skills` (the [skills repo](https://github.com/prezus/skills) canonical pool) |
@@ -31,6 +32,12 @@ directory.
 
 Run `/zed` from any Pi session to open `ctx.cwd` in Zed. It uses macOS `open`
 on Darwin and the `zeditor` CLI supplied by the Arch package on Linux.
+
+Run `/worktrees` inside a `.bare` repository to list its worktrees (branch, changed-file
+count), fetch, create one (`git wt add`), check out a remote branch detached
+(`git wt review`), open one, or remove one (`git wt remove`, optionally `--branch`).
+Creating or opening starts `pi` in a new Rex tab there; outside Rex it only reports the
+path. It refuses to remove the worktree the session runs in.
 
 `agent/settings.json` is the package manifest. Every source is pinned: npm to an exact version,
 git to a release tag or commit. Bun installs

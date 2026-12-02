@@ -112,6 +112,7 @@ home*/.pi/agent/*
 !home*/.pi/agent/extensions/
 home*/.pi/agent/extensions/*
 !home*/.pi/agent/extensions/zed.ts
+!home*/.pi/agent/extensions/worktrees.ts
 #     Guards vendored from dmmulroy/.dotfiles; cloak.json is pi-cloak's pattern list.
 !home*/.pi/agent/extensions/git-interceptor.ts
 !home*/.pi/agent/extensions/secret-guard.ts
