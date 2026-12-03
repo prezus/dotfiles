@@ -9,6 +9,8 @@
   ],
   "quietStartup": false,
   "showHardwareCursor": true,
+  "tuiMode": "regular",
+  "fullscreenCopyOnSelect": false,
   "npmCommand": [
     "bun"
   ],
