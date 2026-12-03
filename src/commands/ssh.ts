@@ -41,8 +41,11 @@ export function buildBlock(socketPath: string): string {
     "    HostKeyAlgorithms +ssh-rsa",
     "    SetEnv TERM=xterm-256color",
     "",
-    "Host 192.168.*",
-    "    KexAlgorithms +diffie-hellman-group14-sha1,diffie-hellman-group1-sha1",
+    // Legacy work network hardware needs SHA-1 key exchange. Its subnets are the
+    // employer's, so they live in this untracked file, not in this public repo.
+    // ssh skips a missing Include, so machines without it get no exception.
+    // It must never cover the homelab.
+    "Include ~/.ssh/config.d/legacy-kex",
     END,
   ].join("\n")
 }

@@ -332,7 +332,8 @@ sequences when piped.
   **When something appears to solve a problem you have never had, run `git log -S '<string>'`
   and find out when it arrived before assuming it earns its place.** Candidates that came in
   with the adaptation and have never been re-justified: the `FISH_TOOL_COMPLETIONS` list and
-  the legacy-host SSH stanza (`ssh-rsa`, `diffie-hellman-group1-sha1` for `192.168.*`).
+  the legacy-host SSH stanza (`ssh-rsa` for every host). The SHA-1 KEX exception
+  was narrowed to work subnets in an untracked `~/.ssh/config.d/legacy-kex`, included by `dotfiles ssh`.
   The ESP/Xtensa Rust toolchain used to be on that list and has now been through exactly this
   exercise: it turned out to be genuinely used (`~/Projects/esp32-genset`) but never actually
   wired — `.zshrc` sourced a `~/.config/esp32/env.sh` that had never existed, so the `[ -f ]`
