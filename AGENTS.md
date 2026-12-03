@@ -249,11 +249,17 @@ sequences when piped.
   two installs means PATH order decides which Pi runs, and the stale one wins silently.
   mise resolves `latest` once, at install; `dotfiles update` → Language tools runs
   `mise upgrade` so it doesn't freeze.
+- **Claude Code, Pi and OpenCode track releases the day they ship.** mise holds back releases
+  younger than 24h (`minimum_release_age`); `minimum_release_age_excludes` in
+  `home/.config/mise/config.toml` exempts `claude`, `pi` and `opencode` only, so the next
+  `mise upgrade` takes them at once. On macOS Claude Code is the `claude-code@latest`
+  cask, which is already the newest channel. Add another tool to the list only when
+  something needs it ahead; everything else keeps the hold.
 - **OpenCode is managed by mise too** (`opencode = "latest"`, npm `@opencode/cli`), not
   Homebrew. It was in both until 2026-10: mise's shim won on PATH, so the newer brew copy
   never ran. Don't re-add `brew "opencode"` (the `opencode-desktop` cask is the separate
-  Desktop app and stays). mise holds back releases younger than 24h
-  (`minimum_release_age`), so a release lands the day after it ships.
+  Desktop app and stays). It is exempt from mise's 24h release hold (see above), so a
+  release lands the day it ships.
 - **1Password SSH** — no keygen; `dotfiles ssh` binds `IdentityAgent`; git signs via `op-ssh-sign`.
 - **Two shells** — zsh is the current login shell; fish is being adopted (starship prompt shared, so both look identical). See `home/.config/fish/AGENTS.md`.
 

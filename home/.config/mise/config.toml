@@ -5,6 +5,11 @@
 # stop resolving without an error.
 [settings]
 idiomatic_version_file_enable_tools = ["node"]
+# mise holds back releases younger than 24h. The coding agents should be the
+# exception: track their releases on the day they ship. Everything else stays held.
+# (macOS installs Claude Code from the claude-code@latest cask, already the
+# newest channel; this entry covers Linux, where mise installs it.)
+minimum_release_age_excludes = ["claude", "opencode", "pi"]
 
 [tools]
 claude = { version = "latest", os = ["linux"] }
