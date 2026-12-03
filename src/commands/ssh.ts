@@ -46,6 +46,12 @@ export function buildBlock(socketPath: string): string {
     // ssh skips a missing Include, so machines without it get no exception.
     // It must never cover the homelab.
     "Include ~/.ssh/config.d/legacy-kex",
+    "",
+    // macOS's /etc/ssh/crypto.conf moves ecdh-sha2-nistp256 to the front. Prefer
+    // ML-KEM instead. ssh uses the first value it finds, so this must come after
+    // the work include, or it would override that exception.
+    "Match all",
+    "    KexAlgorithms ^mlkem768x25519-sha256",
     END,
   ].join("\n")
 }
