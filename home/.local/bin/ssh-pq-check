@@ -1,0 +1,53 @@
+#!/usr/bin/env bash
+# ssh-pq-check — which SSH hosts negotiate post-quantum key exchange?
+#
+#   ssh-pq-check              every host in ~/.ssh/known_hosts
+#   ssh-pq-check host1 host2  just these
+#
+# Connects only as far as key exchange: every auth method is off, so nothing logs
+# in and the 1Password agent is never asked. Uses your normal ssh config, so it
+# reports what a real `ssh <host>` would negotiate (work subnets included).
+# Hosts are read at run time, never stored: this repo is public.
+set -uo pipefail
+
+PQ_RE='^(mlkem|sntrup)'
+JOBS=${JOBS:-8}
+TIMEOUT=${TIMEOUT:-5}
+
+hosts() {
+  local kh="$HOME/.ssh/known_hosts"
+  [[ -r $kh ]] || { echo "no $kh" >&2; return 1; }
+  # Field 1 is a comma list of names; skip markers (@cert-authority) and hashed (|1|) entries.
+  awk '!/^[[:space:]]*(#|$|@)/ { n = split($1, a, ","); for (i = 1; i <= n; i++) if (a[i] !~ /^\|/) print a[i] }' "$kh" | sort -u
+}
+
+probe() {
+  local entry=$1 host port=() out kex
+  # known_hosts writes non-22 ports as [host]:port
+  if [[ $entry =~ ^\[(.+)\]:([0-9]+)$ ]]; then
+    host=${BASH_REMATCH[1]}; port=(-p "${BASH_REMATCH[2]}")
+  else
+    host=$entry
+  fi
+  out=$(ssh -v "${port[@]}" -o BatchMode=yes -o ConnectTimeout="$TIMEOUT" \
+    -o PubkeyAuthentication=no -o PasswordAuthentication=no \
+    -o KbdInteractiveAuthentication=no -o GSSAPIAuthentication=no \
+    -o HostbasedAuthentication=no -o IdentityAgent=none \
+    "$host" true 2>&1 </dev/null)
+  kex=$(sed -n 's/.*kex: algorithm: //p' <<<"$out" | head -1)
+  if [[ -n $kex && $kex =~ $PQ_RE ]]; then
+    printf 'PQ      %-40s %s\n' "$entry" "$kex"
+  elif [[ -n $kex ]]; then
+    printf 'NO-PQ   %-40s %s\n' "$entry" "$kex"
+  elif grep -q 'no matching key exchange' <<<"$out"; then
+    printf 'NO-KEX  %-40s %s\n' "$entry" "no shared key exchange"
+  else
+    printf 'DOWN    %-40s %s\n' "$entry" "$(grep -m1 -E '^ssh: |^Connection (closed|reset)|^kex_exchange_identification' <<<"$out" | sed 's/^.*: //')"
+  fi
+}
+export -f probe
+export PQ_RE TIMEOUT
+
+if (($#)); then printf '%s\n' "$@"; else hosts; fi |
+  xargs -P "$JOBS" -I{} bash -c 'probe "$1"' _ {} |
+  sort
