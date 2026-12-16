@@ -46,6 +46,7 @@ import { CONFLICT_REASON, planStowAll } from "../../lib/stow.ts"
 import { readEntries } from "../../lib/skills-layout.ts"
 import { IS_OMARCHY, PLATFORM, type Platform } from "../../lib/platform.ts"
 import { backend } from "../../lib/pkgbackend.ts"
+import { checkTaps, remedyFor } from "../../lib/brewtaps.ts"
 import { VendorManifestJson } from "../../lib/vendor-manifest.ts"
 
 export type Status = "ok" | "warn" | "fail" | "info"
@@ -932,6 +933,35 @@ const untrackedPackagesCheck: Check = {
   },
 }
 
+/** A tap whose repo was deleted or made private breaks every `brew update`
+ *  (Keychain dialog, then "-128"). See lib/brewtaps.ts. */
+const brewTapsCheck: Check = {
+  id: "brew-taps",
+  section: "Packages",
+  label: "tap remotes",
+  platforms: ["darwin"],
+  run: async () => {
+    const taps = await checkTaps()
+    if (taps.length === 0) return { status: "info", message: "" }
+    const gone = taps.filter((t) => t.state === "gone")
+    const unknown = taps.filter((t) => t.state === "unknown")
+    const extra: ExtraLine[] = [
+      ...gone.flatMap((t) => [
+        { kind: "warn" as const, text: `${t.name} — ${t.remote}: ${t.detail ?? ""}` },
+        ...remedyFor(t).map((text) => ({ kind: "raw" as const, text: `    ${text}` })),
+      ]),
+      ...unknown.map((t) => ({ kind: "info" as const, text: `${t.name} — not checked: ${t.detail ?? ""}` })),
+    ]
+    if (gone.length > 0)
+      return { status: "warn", message: `${gone.length} tap(s) gone upstream — brew update will fail:`, extra }
+    return {
+      status: "ok",
+      message: `tap remotes — ${taps.length - unknown.length} of ${taps.length} reachable`,
+      extra: extra.length > 0 ? extra : undefined,
+    }
+  },
+}
+
 // ─── Environment ────────────────────────────────────────────────────
 
 const pathCheck: Check = {
@@ -1183,6 +1213,7 @@ const ALL_CHECKS: Check[] = [
   repoHooksCheck,
   missingPackagesCheck,
   untrackedPackagesCheck,
+  brewTapsCheck,
   cargoToolsCheck,
   goToolsCheck,
   pwshModulesCheck,

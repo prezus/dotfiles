@@ -4,6 +4,7 @@
 // are one selection, made once, before anything runs.
 import { join } from "node:path"
 import { readBundle } from "../lib/brew.ts"
+import { checkTaps, remedyFor } from "../lib/brewtaps.ts"
 import { DOTFILES_DIR, SKILLS_REPO } from "../lib/env.ts"
 import { commandExists, probe, runInteractiveCode } from "../lib/exec.ts"
 import { isDirectory } from "../lib/fs.ts"
@@ -222,6 +223,17 @@ export async function update(argv: string[] = []): Promise<number> {
           // yay -Syu covers repo AND AUR in one transaction, and escalates
           // itself — wrapping it in sudo makes it refuse to run.
           return { ok: (await runInteractiveCode(["yay", "-Syu"], { needsStdin: true })) === 0 }
+        }
+        // A dead tap makes `brew update` pop a Keychain password dialog and
+        // fail with "-128". Name it and its remedy instead of running into it.
+        printInfo("checking tap remotes...")
+        const gone = (await checkTaps()).filter((t) => t.state === "gone")
+        if (gone.length > 0) {
+          for (const tap of gone) {
+            printWarning(`tap ${tap.name} is gone (${tap.remote}): ${tap.detail ?? ""}`)
+            for (const line of remedyFor(tap)) printInfo(`  ${line}`)
+          }
+          return { ok: false, detail: `unreachable tap(s): ${gone.map((t) => t.name).join(", ")} — brew update skipped` }
         }
         const updated = await runInteractiveCode(["brew", "update"])
         const upgraded = await runInteractiveCode(["brew", "upgrade"])
