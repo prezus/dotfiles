@@ -11,6 +11,10 @@
   // Enable AI features (agent panel, chat, etc.) but keep inline predictions off
   "cli_default_open_behavior": "new_window",
   "agent": {
+    "prevent_idle_sleep": false,
+    "threads_sidebar": {
+      "auto_open": false
+    },
     "dock": "right",
     "favorite_models": [],
     "model_parameters": []
