@@ -16,6 +16,9 @@ claude = { version = "latest", os = ["linux"] }
 codex = "latest"
 gh = "latest"
 lua = "5.1.5"
-node = "26.7.0"
+# A major line, not an exact version: `mise upgrade` (dotfiles update → Language
+# tools) takes every 26.x as it clears the 24h hold. A new major is a deliberate
+# edit, since globals installed under the old version's directory drop off PATH.
+node = "26"
 opencode = "latest"
 pi = "latest"

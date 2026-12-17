@@ -5,3 +5,7 @@ electron-builder
 sharp-cli
 svgexport
 svelte-language-server
+# Cloudflare's CLI (https://developers.cloudflare.com/cf/). npm-only; Homebrew's
+# "cf" formula is an unrelated timestamp filter. Its launcher runs on Node, so it
+# needs the mise Node to satisfy cf's engines (>= 26.12 on the 26 line).
+cf
