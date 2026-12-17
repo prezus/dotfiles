@@ -16,9 +16,13 @@ claude = { version = "latest", os = ["linux"] }
 codex = "latest"
 gh = "latest"
 lua = "5.1.5"
-# A major line, not an exact version: `mise upgrade` (dotfiles update → Language
-# tools) takes every 26.x as it clears the 24h hold. A new major is a deliberate
-# edit, since globals installed under the old version's directory drop off PATH.
-node = "26"
+# Normally a major line ("26"): `mise upgrade` (dotfiles update → Language tools)
+# takes every 26.x as it clears the 24h hold. A new major is a deliberate edit,
+# since globals installed under the old version's directory drop off PATH.
+# TEMPORARY exact pin: 26.15.1 (2026-12-17) fixes a CVSS 9.8 CVE exploited in the
+# wild, and the 24h hold would otherwise resolve "26" to the vulnerable 26.15.0
+# on any machine that hasn't installed it yet. An exact version skips the hold.
+# Go back to "26" once `mise latest node@26` returns 26.15.1 or newer.
+node = "26.15.1"
 opencode = "latest"
 pi = "latest"
