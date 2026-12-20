@@ -71,6 +71,27 @@ describe("Pi plugin manifest", () => {
     ])
   })
 
+  // Regression: on a machine where stow folded ~/.pi into one link, the npm dir sat inside
+  // this repo with no manifest of its own, so `bun add` wrote the plugins into the repo's
+  // package.json and Pi's node_modules stayed empty.
+  it("gives the npm dir its own manifest so Bun cannot resolve an ancestor's", async () => {
+    const root = await mkdtemp(join(tmpdir(), "dotfiles-pi-manifest-"))
+    const settingsPath = join(root, "settings.json")
+    const npmDir = join(root, "npm")
+    await writeFile(join(root, "package.json"), JSON.stringify({ name: "ancestor" }))
+    await writeFile(settingsPath, JSON.stringify({ packages: ["npm:pi-stop@1.3.0"] }))
+
+    let manifestAtInstall: string | undefined
+    const runtime = runtimeFor(npmDir, async (_command, options) => {
+      manifestAtInstall = await readFile(join(options?.cwd ?? "", "package.json"), "utf8")
+      await writePackage(npmDir, "pi-stop", "1.3.0")
+      return 0
+    })
+
+    expect(await piPlugins(["install"], { settingsPath, npmDir, runtime })).toBe(0)
+    expect(JSON.parse(manifestAtInstall ?? "{}")).toEqual({ private: true })
+  })
+
   // Regression: one git: entry in settings used to reject the whole file, so every
   // `dotfiles pi` subcommand failed and the npm plugins went unchecked too.
   it("installs npm and git packages from one manifest and holds git packages to a pin", async () => {
@@ -84,7 +105,7 @@ describe("Pi plugin manifest", () => {
     await git("init", "-q")
     await writeFile(join(clone, "index.ts"), "export {}\n")
     await git("add", ".")
-    await git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "init")
+    await git("-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "init")
     const sha = (await git("rev-parse", "HEAD")).stdout.trim()
 
     await writeFile(

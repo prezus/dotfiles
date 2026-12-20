@@ -104,6 +104,21 @@ const defaultRuntime: PiPluginRuntime = {
   },
 }
 
+/**
+ * Give the npm dir its own package.json so `bun add` stops there. Without one Bun walks up
+ * to the nearest ancestor manifest, and when stow folds `~/.pi` into a single link that
+ * ancestor is this repo's package.json: the plugins land in the CLI's dependencies instead.
+ */
+const prepareNpmDir = async (npmDir: string, runtime: PiPluginRuntime): Promise<void> => {
+  await runtime.mkdir(npmDir)
+  const manifest = join(npmDir, "package.json")
+  try {
+    await runtime.readFile(manifest)
+  } catch {
+    await runtime.writeFile(manifest, `${JSON.stringify({ private: true }, null, 2)}\n`)
+  }
+}
+
 /** Paths and process operations that may be replaced by integration tests. */
 export type PiPluginOptions = {
   readonly settingsPath?: string
@@ -360,7 +375,7 @@ async function install(options: PiPluginOptions): Promise<number> {
       return 1
     }
     const npmDir = options.npmDir ?? DEFAULT_NPM_DIR
-    await runtime.mkdir(npmDir)
+    await prepareNpmDir(npmDir, runtime)
     printInfo(`Installing ${specs.length} pinned Pi plugin(s) with Bun`)
     const code = await runtime.runInteractiveCode(["bun", "add", "--exact", ...specs], { cwd: npmDir })
     if (code !== 0) {
@@ -529,7 +544,7 @@ async function update(argv: readonly string[], options: PiPluginOptions): Promis
       return 1
     }
     const npmDir = options.npmDir ?? DEFAULT_NPM_DIR
-    await runtime.mkdir(npmDir)
+    await prepareNpmDir(npmDir, runtime)
     const code = await runtime.runInteractiveCode(["bun", "add", "--exact", ...specs], { cwd: npmDir })
     if (code !== 0) {
       printError("Pi plugin update failed; tracked pins were not changed")
