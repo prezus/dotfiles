@@ -12,7 +12,7 @@ const legacy = [
 describe("managed SSH block", () => {
   it("adopts legacy markers without duplicating Host entries", () => {
     const applied = applyManagedBlock(`${legacy}\n${buildBlock(socket)}\n`, socket)
-    expect(applied.split("Host *").length - 1).toBe(1)
+    expect(applied.split("\n").filter((line) => line === "Host *").length).toBe(1)
     expect(applied).not.toContain("/old/agent.sock")
   })
 

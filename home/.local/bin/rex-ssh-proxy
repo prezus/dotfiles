@@ -1,0 +1,75 @@
+#!/bin/sh
+# rex-ssh-proxy: an ssh ProxyCommand that reaches a host's sshd through its Rex server.
+#
+#   Host *.rex
+#       ProxyCommand ~/.local/bin/rex-ssh-proxy %h %p    (written by `dotfiles ssh`)
+#
+# HOST.rex names the Rex host labelled HOST (`rex hosts`). The proxy runs
+# `rex forward new -L` from a free local port to the host's localhost:PORT and
+# relays stdin/stdout to it with nc; the forward ends with the connection. So
+# ssh, scp, rsync and git reach any Rex host that runs sshd, wherever Rex reaches
+# it: scourge runs no tailscaled (Rex's built-in Tailscale has its name) and its
+# sshd answers on the LAN only, yet `ssh scourge.rex` works from anywhere on the tailnet.
+#
+# Nothing but the relay may write to stdout: it is the ssh connection.
+# A forward needs a session on the host to hold its block; it uses one labelled
+# "ssh-tunnels", made on first use.
+set -eu
+
+label=${1:?usage: rex-ssh-proxy HOST[.rex] [PORT]}
+label=${label%.rex}
+target_port=${2:-22}
+[ "$target_port" = 0 ] && target_port=22
+
+rex=rex
+if [ -n "${REX_BIN_DIR:-}" ] && [ -x "$REX_BIN_DIR/rex" ]; then
+  rex="$REX_BIN_DIR/rex"
+elif ! command -v rex >/dev/null 2>&1; then
+  # Rex for Mac ships its CLI inside the app; ssh may run without a Rex terminal's PATH.
+  rex="$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex"
+fi
+
+say() { printf 'rex-ssh-proxy: %s\n' "$*" >&2; }
+
+session=$("$rex" -S "$label" ls --json </dev/null |
+  jq -r '.sessions[] | select(.label == "ssh-tunnels") | .session_id' | head -n 1) ||
+  { say "can't reach Rex host $label"; exit 1; }
+if [ -z "$session" ]; then
+  session=$("$rex" -S "$label" new ssh-tunnels --json </dev/null | jq -r .session_id)
+fi
+
+log=$(mktemp "${TMPDIR:-/tmp}/rex-ssh-proxy.XXXXXX")
+fwd=""
+stop_forward() {
+  if [ -n "$fwd" ]; then
+    kill "$fwd" 2>/dev/null || true
+    wait "$fwd" 2>/dev/null || true
+    fwd=""
+  fi
+}
+trap 'stop_forward; rm -f "$log"' EXIT
+trap 'exit 1' HUP INT TERM
+
+attempt=0
+while [ "$attempt" -lt 3 ]; do
+  attempt=$((attempt + 1))
+  port=$(awk -v seed="$$$attempt" 'BEGIN { srand(seed); print 20000 + int(rand() * 40000) }')
+  "$rex" -S "$label" forward new -s "$session" -L "127.0.0.1:$port:localhost:$target_port" \
+    </dev/null >"$log" 2>&1 &
+  fwd=$!
+  waited=0
+  while [ "$waited" -lt 60 ]; do
+    if nc -z 127.0.0.1 "$port" 2>/dev/null; then
+      status=0
+      nc 127.0.0.1 "$port" || status=$?
+      exit "$status"
+    fi
+    kill -0 "$fwd" 2>/dev/null || break
+    sleep 0.25
+    waited=$((waited + 1))
+  done
+  stop_forward
+done
+say "no forward to $label:$target_port came up"
+cat "$log" >&2
+exit 1

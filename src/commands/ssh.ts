@@ -47,6 +47,18 @@ export function buildBlock(socketPath: string): string {
     // It must never cover the homelab.
     "Include ~/.ssh/config.d/legacy-kex",
     "",
+    // HOST.rex: ssh to the Rex host labelled HOST through its Rex connection
+    // (home/.local/bin/rex-ssh-proxy), so a machine Rex reaches over its built-in
+    // Tailscale needs no tailscaled or open sshd. Rex authenticates the tunnel, so
+    // trusting a first host key is safe; a changed one still fails. ControlMaster
+    // lets the many ssh calls of a pi session transfer share one tunnel.
+    "Host *.rex",
+    "    ProxyCommand ~/.local/bin/rex-ssh-proxy %h %p",
+    "    StrictHostKeyChecking accept-new",
+    "    ControlMaster auto",
+    "    ControlPath ~/.ssh/cm-%C",
+    "    ControlPersist 2m",
+    "",
     // macOS's /etc/ssh/crypto.conf moves ecdh-sha2-nistp256 to the front. Prefer
     // ML-KEM instead. ssh uses the first value it finds, so this must come after
     // the work include, or it would override that exception.
