@@ -74,59 +74,245 @@ const SECRET_NAMES: RegExp[] = [
 	/^id_(?:rsa|ed25519|ecdsa|dsa)$/,
 ];
 const NOT_SECRET = /\.(?:example|sample|template|defaults?|dist)(?:\.|$)/;
+// Certificates and public keys share .pem with private keys but are meant to be shared.
+const PUBLIC_PEM = /^(?!.*priv).*(?:public|cert(?:ificate)?s?|chain|root-?ca\d*|^ca)(?:[-_.][\w.-]*)?\.pem$/i;
 const SECRET_DIRS = [".ssh", ".aws", ".gnupg", ".config/op", ".kube"].map((d) => `${homedir()}/${d}/`);
 
 export const expandHome = (p: string): string =>
 	p === "~" ? homedir() : p.startsWith("~/") ? homedir() + p.slice(1) : p.replace(/^\$HOME(?=\/|$)/, homedir());
 
 export function isSecretPath(raw: string, cwd: string): boolean {
+	if (raw.includes("\n")) return false; // prose or a script, not a path
 	const path = resolve(cwd, expandHome(raw.replace(/^@/, "")));
 	const name = basename(path);
-	if (NOT_SECRET.test(name)) return false;
+	if (NOT_SECRET.test(name) || PUBLIC_PEM.test(name)) return false;
 	return SECRET_NAMES.some((re) => re.test(name)) || SECRET_DIRS.some((dir) => path.startsWith(dir));
 }
 
 
 // Leading words that change nothing about what the rest of the segment does.
-const PREFIXES = new Set(["sudo", "command", "exec", "time", "nohup"]);
+const PREFIXES = new Set(["sudo", "command", "exec", "time", "nohup", "if", "then", "else", "elif", "while", "until", "do", "!", "{"]);
 // Commands that can name a secret file without revealing or changing it.
-const HARMLESS = new Set(["ls", "test", "[", "stat", "file", "realpath", "dirname", "basename"]);
+const HARMLESS = new Set(["ls", "test", "[", "[[", "stat", "file", "realpath", "dirname", "basename", "echo", "printf"]);
 const SHELLS = new Set(["bash", "sh", "zsh", "fish"]);
+
+interface Word {
+	text: string;
+	/** The parts the shell expands: everything but single-quoted and escaped text. */
+	live: string;
+	/** The command this word belongs to. */
+	owner: Segment;
+}
 
 interface Segment {
 	words: string[];
-	/** The segment as written, redirections included. */
-	raw: string;
-	/** Inside `$(...)` or backticks: its output feeds another command, not the agent. */
-	substituted: boolean;
+	/** The same words, with what the shell expands in each. */
+	full: Word[];
+	/** Text in which the shell expands variables, unquoted heredocs included. */
+	live: string;
+	/** Leading NAME=value words. */
+	assigns: Word[];
+	redirects: { op: string; fd: string; target: string }[];
+	/** Heredoc bodies fed to this command. */
+	heredocs: string[];
+	/** Inside $(...), <(...) or backticks: the word its output becomes part of. */
+	into?: Word;
 	/** The command this segment's stdout is piped into, if any. */
-	pipedTo?: string;
+	pipedTo?: Segment;
 }
 
-function segments(command: string): Segment[] {
-	const pieces = command.split(/(&&|\|\||[;|&\n]|\$\(|`)/);
-	const out: Segment[] = [];
-	for (let i = 0; i < pieces.length; i += 2) {
-		const raw = pieces[i]!;
-		const before = pieces[i - 1];
-		let words = (raw.match(/"[^"]*"|'[^']*'|\S+/g) ?? [])
-			.map((w) => w.replace(/^\d*[<>]+&?/, "").replace(/^["']|["']$/g, ""))
-			.filter(Boolean);
-		let k = 0;
-		while (k < words.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[k]!) || PREFIXES.has(words[k]!))) k++;
-		// `env FOO=1 cmd` runs cmd; a bare `env` (or with only flags) dumps the environment.
-		if (words[k] === "env" && words.slice(k + 1).some((w) => !w.startsWith("-") && !w.includes("="))) {
-			k++;
-			while (k < words.length && (words[k]!.startsWith("-") || words[k]!.includes("="))) k++;
-		}
-		words = words.slice(k);
-		const next = pieces[i + 1] === "|" ? (pieces[i + 2] ?? "").trim().split(/\s+/)[0] : undefined;
-		if (words.length > 0) out.push({ words, raw, substituted: before === "$(" || before === "`", pipedTo: next || undefined });
+function stripPrefixes(words: Word[]): Word[] {
+	let k = 0;
+	while (k < words.length && (/^[A-Za-z_][A-Za-z0-9_]*\+?=/.test(words[k]!.text) || PREFIXES.has(words[k]!.text))) k++;
+	// env FOO=1 cmd runs cmd; a bare env (or with only flags) dumps the environment.
+	if (words[k]?.text === "env" && words.slice(k + 1).some((w) => !w.text.startsWith("-") && !w.text.includes("="))) {
+		k++;
+		while (k < words.length && (words[k]!.text.startsWith("-") || words[k]!.text.includes("="))) k++;
 	}
+	return words.slice(k);
+}
+
+/**
+ * Splits a command into the simple commands the shell would run. Quotes, comments and
+ * heredocs are data, not commands, so prose in a commit message or a Python heredoc is
+ * not mistaken for one; $(...) and backticks inside double quotes do run, and are split out.
+ */
+function segments(src: string): Segment[] {
+	const out: Segment[] = [];
+	const pending: { delimiter: string; quoted: boolean; tabs: boolean; segment: Segment }[] = [];
+
+	/** Reads text the shell expands but does not split: a double-quoted string or a heredoc body. */
+	function expanding(text: string, i: number, close: string | undefined, word: Word): number {
+		while (i < text.length && text[i] !== close) {
+			if (text[i] === "\\") {
+				word.text += text[i + 1] ?? "";
+				i += 2;
+			} else {
+				i = character(text, i, word);
+			}
+		}
+		return i + 1;
+	}
+
+	/** One character, or one whole substitution. */
+	function character(text: string, i: number, word: Word): number {
+		if (text.startsWith("$((", i)) {
+			const end = text.indexOf("))", i);
+			const stop = end < 0 ? text.length : end + 2;
+			word.text += text.slice(i, stop);
+			word.live += text.slice(i, stop);
+			return stop;
+		}
+		const open = text.startsWith("$(", i) ? 2 : text[i] === "`" ? 1 : 0;
+		if (open) {
+			word.text += "$()";
+			return commands(text, i + open, open === 2 ? ")" : "`", word);
+		}
+		word.text += text[i];
+		word.live += text[i];
+		return i + 1;
+	}
+
+	/** Reads commands up to the closing character; returns the index after it. */
+	function commands(text: string, i: number, close: string | undefined, into?: Word): number {
+		const blank = (): Segment => ({ words: [], full: [], live: "", assigns: [], redirects: [], heredocs: [], into });
+		let segment = blank();
+		let words: Word[] = [];
+		let word: Word | undefined;
+		let redirect: { op: string; fd: string } | undefined;
+		let quoted = false;
+		let upstream: Segment | undefined;
+
+		const endWord = () => {
+			if (!word) return;
+			if (!redirect) words.push(word);
+			else if (redirect.op.startsWith("<<") && redirect.op !== "<<<") {
+				pending.push({ delimiter: word.text, quoted, tabs: redirect.op === "<<-", segment });
+			} else {
+				segment.live += " " + word.live;
+				if (redirect.op !== "<<<") segment.redirects.push({ ...redirect, target: word.text });
+			}
+			word = redirect = undefined;
+			quoted = false;
+		};
+		const endSegment = (piped = false) => {
+			endWord();
+			const kept = stripPrefixes(words);
+			segment.words = kept.map((w) => w.text);
+			segment.full = kept;
+			segment.assigns = words.slice(0, words.length - kept.length).filter((w) => /^\w+\+?=/.test(w.text));
+			segment.live += " " + kept.map((w) => w.live).join(" ");
+			const empty = words.length === 0 && segment.redirects.length === 0;
+			if (!empty) {
+				if (upstream) upstream.pipedTo = segment;
+				out.push(segment);
+				upstream = piped ? segment : undefined;
+			}
+			segment = blank();
+			words = [];
+			redirect = undefined;
+		};
+
+		while (i < text.length) {
+			const c = text[i]!;
+			if (c === close) {
+				endSegment();
+				return i + 1;
+			}
+			if (c === "\n") {
+				endSegment();
+				i = heredocBodies(text, i + 1);
+			} else if (/\s/.test(c)) {
+				endWord();
+				i++;
+			} else if (c === "#" && !word) {
+				while (i < text.length && text[i] !== "\n") i++;
+			} else if (c === "\\") {
+				if (text[i + 1] !== "\n") {
+					word ??= { text: "", live: "", owner: segment };
+					word.text += text[i + 1] ?? "";
+					quoted = true;
+				}
+				i += 2;
+			} else if (c === "'" || text.startsWith("$'", i)) {
+				word ??= { text: "", live: "", owner: segment };
+				quoted = true;
+				const ansi = c === "$";
+				i += ansi ? 2 : 1;
+				while (i < text.length && text[i] !== "'") {
+					if (ansi && text[i] === "\\") i++;
+					word.text += text[i++] ?? "";
+				}
+				i++;
+			} else if (c === '"') {
+				word ??= { text: "", live: "", owner: segment };
+				quoted = true;
+				i = expanding(text, i + 1, '"', word);
+			} else if ((c === "<" || c === ">") && text[i + 1] === "(") {
+				word ??= { text: "", live: "", owner: segment };
+				word.text += "$()";
+				i = commands(text, i + 2, ")", word);
+			} else if (c === "<" || c === ">" || text.startsWith("&>", i)) {
+				let fd = "";
+				if (c === "&") {
+					fd = "&";
+					i++;
+				} else if (word && !quoted && /^\d+$/.test(word.text)) {
+					fd = word.text;
+					word = undefined;
+				}
+				endWord();
+				const op = /^(?:<<<|<<-|<<|<>|<&|>>|>&|>\||[<>])/.exec(text.slice(i, i + 3))![0];
+				redirect = { op, fd };
+				i += op.length;
+			} else if (c === "|" || c === "&" || c === ";" || c === "(" || c === ")") {
+				const double = text[i + 1] === c && (c === "|" || c === "&");
+				endSegment(c === "|" && !double);
+				i += double || text.startsWith("|&", i) ? 2 : 1;
+				if (c === "(") i = commands(text, i, ")", into);
+			} else {
+				word ??= { text: "", live: "", owner: segment };
+				i = character(text, i, word);
+			}
+		}
+		endSegment();
+		return i;
+	}
+
+	function heredocBodies(text: string, i: number): number {
+		for (const { delimiter, quoted, tabs, segment } of pending.splice(0)) {
+			let body = "";
+			while (i < text.length) {
+				const end = text.indexOf("\n", i);
+				const line = text.slice(i, end < 0 ? text.length : end);
+				i = end < 0 ? text.length : end + 1;
+				if ((tabs ? line.replace(/^\t+/, "") : line) === delimiter) break;
+				body += line + "\n";
+			}
+			segment.heredocs.push(body);
+			if (quoted) continue;
+			const word: Word = { text: "", live: "", owner: segment };
+			expanding(body, 0, undefined, word);
+			segment.live += " " + word.live;
+		}
+		return i;
+	}
+
+	commands(src, 0, undefined);
 	return out;
 }
 
 const has = (words: string[], ...flags: string[]) => words.some((w) => flags.includes(w));
+/** Commands that keep only the NAME of each NAME=value line, or print nothing. */
+function hidesValues(words: string[]): boolean {
+	const [cmd] = words;
+	const args = words.slice(1).join(" ");
+	if (cmd === "cut") return /(?:^| )-d ?=(?: |$)/.test(args) && /(?:^| )-f ?1(?: |$)/.test(args);
+	// awk -F= '{print $1}' and sed 's/=.*//', with nothing else in the program.
+	if (cmd === "awk") return /^-F ?= [^{}]*\{ *print \$1 *;? *\}$/.test(args);
+	if (cmd === "sed") return /^(?:-[Er] )?s\/=\.\*\/[^&\\/]*\/$/.test(args);
+	return (cmd === "grep" || cmd === "rg") && has(words, "-q", "--quiet");
+}
 const shortFlag = (words: string[], letter: string) => words.some((w) => /^-[A-Za-z]+$/.test(w) && w.includes(letter));
 const DANGEROUS_RM_TARGET = /^(?:\/|~\/?|\$HOME\/?|\/Users\/?|\/home\/?|\*|\.\.?\/?|\.git\/?)$/;
 
@@ -134,89 +320,276 @@ export type Verdict = { action: "block" | "ask"; reason: string };
 const block = (reason: string): Verdict => ({ action: "block", reason });
 const ask = (reason: string): Verdict => ({ action: "ask", reason });
 
+/** What riskyBash has learned while walking a command, shared with the commands nested in it. */
+interface Context {
+	cwd: string;
+	/** Whether this command's stdout reaches the agent. */
+	shown: boolean;
+	/** Under op run, where the environment's secrets come from 1Password and output is masked. */
+	opRun: boolean;
+	/** After set -x, which prints every command with its values filled in. */
+	tracing: boolean;
+	/** Variables assigned from a secret-looking one, or from a dump of the environment. */
+	secretVars: Set<string>;
+	/** Variables and files that hold a 1Password value. */
+	opVars: Set<string>;
+	opFiles: Set<string>;
+}
+
+// Commands that show what they are given rather than consume it.
+const DISPLAYS = new Set(["cat", "bat", "head", "tail", "less", "more", "tee", "echo", "printf", "print", "xxd", "od", "hexdump", "strings", "base64", "base32", "jq", "yq", "grep", "rg", "sed", "awk", "cut", "tr", "sort", "uniq", "rev", "tac", "nl", "fold", "fmt", "column", "paste", "expand"]);
+// Of those, the ones xargs would print through.
+const VERBATIM = new Set(["cat", "bat", "echo", "printf", "print", "tee", "head", "tail"]);
+// Of those, the ones whose arguments are a program or a pattern, so a secret there is compared, not shown.
+const COMPARES = new Set(["jq", "yq", "grep", "rg", "awk", "sed"]);
+const DECLARES = new Set(["export", "declare", "typeset", "local", "readonly"]);
+const READS = new Set(["read", "mapfile", "readarray"]);
+const TERMINAL = /^\/dev\/(?:stdout|stderr|tty|fd\/[12])$/;
+
+/** Where a value ends up: shown to the agent, kept in variables or files, or (neither) consumed. */
+interface Sink {
+	printed: boolean;
+	vars: string[];
+	files: string[];
+}
+const CONSUMED: Sink = { printed: false, vars: [], files: [] };
+
+/** Follows a command's stdout. keyed means NAME=value lines, which cut -d= -f1 makes safe. */
+function sinkOf(segment: Segment, ctx: Context, keyed = false): Sink {
+	const shown: Sink = { printed: ctx.shown, vars: [], files: [] };
+	const file = segment.redirects.findLast(toFile)?.target;
+	if (file !== undefined) return TERMINAL.test(file) ? { ...CONSUMED, printed: true } : { ...CONSUMED, files: [file] };
+	if (segment.pipedTo) return fedTo(segment.pipedTo, ctx, keyed);
+	if (!segment.into) return shown;
+
+	const { owner, text } = segment.into;
+	const name = /^([A-Za-z_]\w*)\+?=/.exec(text)?.[1];
+	if (name && (owner.assigns.includes(segment.into) || DECLARES.has(owner.words[0] ?? ""))) {
+		return { printed: ctx.tracing, vars: [name], files: [] };
+	}
+	// "$(op read …)" as the command itself: the shell's "command not found" names it.
+	if (owner.full[0] === segment.into) return { ...CONSUMED, printed: true };
+	return ctx.tracing ? { ...CONSUMED, printed: true } : fedTo(owner, ctx, keyed);
+}
+
+/** What becomes of a value given to a command, as an argument or on stdin. */
+function fedTo(segment: Segment, ctx: Context, keyed = false): Sink {
+	const [cmd = "", ...args] = segment.words;
+	if (READS.has(cmd)) return { ...CONSUMED, vars: args.filter((w) => /^[A-Za-z_]\w*$/.test(w)) };
+	if (cmd === "for") return { ...CONSUMED, vars: args.slice(0, 1) };
+	if (cmd === "curl" && (shortFlag(args, "v") || args.some((w) => /^--(?:verbose|trace)/.test(w)))) return { ...CONSUMED, printed: true };
+	if ((cmd === "grep" || cmd === "rg") && has(args, "-q", "--quiet")) return CONSUMED;
+	if (keyed && hidesValues(segment.words)) return CONSUMED;
+	// ssh host "echo $(op read …)" or op read … | ssh host cat: the command inside does the printing.
+	for (const command of nestedCommands(segment)) {
+		const inner = { ...ctx, shown: sinkOf(segment, ctx).printed };
+		const shows = segments(command).find((s) => DISPLAYS.has(s.words[0] ?? "") && (s.words.length === 1 || s.words.some((w) => w.includes("$()"))));
+		if (shows && sinkOf(shows, inner).printed) return { ...CONSUMED, printed: true };
+	}
+	const xargsShows = cmd === "xargs" && (args.every((w) => w.startsWith("-")) || args.some((w) => VERBATIM.has(w)));
+	if (!xargsShows && !DISPLAYS.has(cmd)) return CONSUMED;
+	const sink = sinkOf(segment, ctx, keyed);
+	return cmd === "tee" ? { ...sink, files: [...sink.files, ...args.filter((w) => !w.startsWith("-"))] } : sink;
+}
+
+function remember(sink: Sink, vars: Set<string>, ctx: Context): void {
+	for (const name of sink.vars) vars.add(name);
+	if (vars === ctx.opVars) for (const file of sink.files) ctx.opFiles.add(resolve(ctx.cwd, expandHome(file)));
+}
+
 /**
- * 1Password: secrets may be injected into a process or a file, never printed where
- * the agent reads them. `op run` masks its child's output by default, so it is fine;
- * everything that writes a secret to stdout is blocked, with the safe form in the reason.
+ * 1Password: a secret may go into a process, a variable or a file, but never where the
+ * agent reads it. op run masks its child's output by default, so it is fine. Anything
+ * else that writes a secret to stdout is followed to where it lands, and blocked only
+ * if that is the agent.
  */
-// Commands that would show piped input to the agent rather than consume it.
-const DISPLAYS = new Set(["cat", "head", "tail", "less", "more", "tee", "echo", "printf", "xxd", "od", "base64", "jq", "grep", "rg", "sed", "awk", "cut", "tr", "sort", "uniq", "wc", "pbcopy"]);
 // `field[type]=value` assignments for op item create/edit that carry a secret.
 const SECRET_ASSIGNMENT = /^[^=]*(?:\[(?:password|concealed|otp)\]|pass|secret|token|credential|key)[^=]*=(.+)$/i;
 
-function opVerdict({ words, raw, substituted, pipedTo }: Segment): Verdict | undefined {
-	const args = words.slice(1);
+/** The op commands that write a secret to stdout, or undefined. */
+function opPrints(args: string[], json: boolean): string | undefined {
 	const [sub, sub2] = args;
-	const outFile = has(args, "-o", "--out-file") || args.some((w) => w.startsWith("--out-file="));
-	const discarded = /(?:^|\s)(?:1?>|&>)\s*\/dev\/null\b/.test(raw);
-	const json = args.includes("--format=json") || args.some((w, i) => w === "--format" && args[i + 1] === "json");
+	if (has(args, "--reveal", "--otp")) return "revealed 1Password secrets (--reveal/--otp)";
+	if (sub === "read" || sub === "inject") return `a 1Password secret (op ${sub})`;
+	if (sub === "document" && sub2 === "get") return "a 1Password document";
+	if (sub === "environment" && sub2 === "read") return "a 1Password Environment's secrets";
+	// The default output conceals sensitive fields (that is what --reveal undoes); JSON does not.
+	if (sub === "item" && json && has([sub2 ?? ""], "get", "create", "edit")) return `an item as JSON, concealed values included (op item ${sub2}). The default output hides them`;
+	if (sub === "signin" && has(args, "--raw")) return "a 1Password session token (signin --raw)";
+	if (sub === "run" && has(args, "--no-masking")) return "op run output with secret masking turned off (--no-masking)";
+	if ((sub === "service-account" && sub2 === "create") || (sub === "connect" && (sub2 === "token" || sub2 === "server") && has(args, "create"))) {
+		return `a new 1Password credential (op ${sub} ${sub2})`;
+	}
+	return undefined;
+}
 
-	if (has(args, "--reveal", "--otp") && !discarded) {
-		return block("prints revealed 1Password secrets (--reveal/--otp). Use `op run` or `op inject -o <file>` so the value never reaches the output");
+function opVerdict(segment: Segment, ctx: Context): Verdict | undefined {
+	const args = segment.words.slice(1);
+	const [sub, sub2] = args;
+	const own = sub === "run" && args.includes("--") ? args.slice(0, args.indexOf("--")) : args;
+	if (has(own, "--help", "-h")) return undefined;
+	const json =
+		own.includes("--format=json") || own.some((w, i) => w === "--format" && own[i + 1] === "json") || segment.assigns.some((w) => w.text === "OP_FORMAT=json");
+
+	const what = opPrints(own, json);
+	if (what) {
+		const flag = own.findIndex((w) => w === "-o" || w === "--out-file");
+		const outFile = flag >= 0 ? own[flag + 1] : own.find((w) => w.startsWith("--out-file="))?.slice("--out-file=".length);
+		const sink =
+			outFile !== undefined && !TERMINAL.test(outFile)
+				? { ...CONSUMED, files: [outFile] }
+				: sinkOf(segment, ctx, sub === "inject" || sub === "environment");
+		if (sink.printed) return block(`prints ${what} where the agent reads it. Use \`op run -- <cmd>\`, or send it straight to the command, variable or file that needs it`);
+		remember(sink, ctx.opVars, ctx);
 	}
-	if (sub === "run") {
-		return has(args, "--no-masking") ? block("turns off op run's secret masking (--no-masking)") : undefined;
-	}
-	if (sub === "read" || sub === "inject" || (sub === "document" && sub2 === "get")) {
-		if (outFile) return undefined;
-		if (substituted || (pipedTo && !DISPLAYS.has(pipedTo))) {
-			return ask(`injects a 1Password secret into ${pipedTo ? `\`${pipedTo}\`` : "a command line"}, where nothing masks it if that command echoes it. Prefer \`op run\` with op:// references`);
-		}
-		return block(`prints a 1Password secret to output the agent reads (op ${sub}). Use \`op run -- <cmd>\` with op:// references, or \`-o <file>\``);
-	}
+	if (sub === "service-account" && sub2 === "create") return ask("creates a 1Password service account");
 	if (sub === "item" && (sub2 === "create" || sub2 === "edit")) {
-		// Default output conceals sensitive fields (that is what --reveal undoes); JSON does not.
-		if (json && !discarded) {
-			return block(`prints the item as JSON, secret values included (op item ${sub2} --format json). Drop --format json: the default output conceals secrets and still shows the item's ID`);
-		}
 		const generated = args.some((w) => w.startsWith("--generate-password") || w.startsWith("--ssh-generate-key"));
-		const typed = args.filter((w) => !w.startsWith("-") && SECRET_ASSIGNMENT.exec(w)?.[1]).length > 0;
+		// A value from $(...) or a variable was never seen by the agent.
+		const typed = args.some((w) => !w.startsWith("-") && !/^\$/.test(SECRET_ASSIGNMENT.exec(w)?.[1] ?? "$"));
 		if (typed) {
 			return ask(`writes a secret typed into the command to your 1Password vault (op item ${sub2}), so the agent already has the value. Prefer --generate-password, or take it from its source with $(...)`);
 		}
 		return ask(`writes an item to your 1Password vault (op item ${sub2}${generated ? ", value generated by 1Password and never shown" : ""})`);
 	}
-	if (sub === "item" && sub2 === "get" && json) {
-		return block("prints an item as JSON, which includes its concealed values. Read non-secret fields without --format json, or use `op run`");
-	}
-	if (sub === "signin" && has(args, "--raw")) return block("prints a 1Password session token (signin --raw)");
-	if ((sub === "service-account" && sub2 === "create") || (sub === "connect" && (sub2 === "token" || sub2 === "server"))) {
-		if (!discarded) return block(`creates a 1Password credential and prints it (op ${sub} ${sub2})`);
-	}
 	return undefined;
 }
 
-function segmentVerdict(segment: Segment, cwd: string): Verdict | undefined {
-	const { words } = segment;
+/** Whether a redirection sends stdout to a file, away from the agent. */
+const toFile = (r: Segment["redirects"][number]): boolean =>
+	/^>[>|]?$/.test(r.op) && (r.fd === "" || r.fd === "1" || r.fd === "&");
+
+const SECRET_VAR = /TOKEN|SECRET|PASSWORD|API_?KEY|ACCESS_?KEY/i;
+// A count, a list of parsed tokens, or where a secret lives: not the secret.
+const NOT_SECRET_VAR = /(?:tokens|_count|_file|_path)$/i;
+const isSecretVar = (name: string): boolean => SECRET_VAR.test(name) && !NOT_SECRET_VAR.test(name);
+/** Variables whose value the shell fills in. ${VAR:+x} says only whether VAR is set. */
+const expandedVars = (live: string): string[] =>
+	[...live.matchAll(/\$\{?([A-Za-z_][A-Za-z0-9_]*)(:?\+)?/g)].filter((m) => !m[2]).map((m) => m[1]!);
+
+/** A NAME=value word copies what it expands into NAME. */
+function trackAssignments(segment: Segment, ctx: Context): void {
+	for (const { text, live } of DECLARES.has(segment.words[0] ?? "") ? [...segment.assigns, ...segment.full] : segment.assigns) {
+		const name = /^([A-Za-z_]\w*)\+?=/.exec(text)?.[1];
+		if (!name) continue;
+		const from = expandedVars(live);
+		if (from.some((v) => ctx.opVars.has(v))) ctx.opVars.add(name);
+		else if (from.some((v) => isSecretVar(v) || ctx.secretVars.has(v))) ctx.secretVars.add(name);
+	}
+}
+
+/** A command that uses a variable or file holding a secret. */
+function usesSecret(segment: Segment, ctx: Context): Verdict | undefined {
+	const [cmd = "", ...args] = segment.words;
+	if (cmd === "[" || cmd === "[[" || cmd === "test") return undefined;
+	const vars = expandedVars(segment.live);
+	const holdsOp = (path: string) => ctx.opFiles.has(resolve(ctx.cwd, expandHome(path)));
+	const reads = [...args, ...segment.redirects.filter((r) => r.op === "<").map((r) => r.target)];
+
+	if (vars.some((v) => ctx.opVars.has(v)) || reads.some(holdsOp)) {
+		const sink = ctx.tracing ? { ...CONSUMED, printed: true } : fedTo(segment, ctx);
+		if (sink.printed) return block("prints a value read from 1Password where the agent reads it. Pass it to the command that needs it without echoing it");
+		remember(sink, ctx.opVars, ctx);
+	}
+	if (vars.some((v) => !ctx.opVars.has(v) && (isSecretVar(v) || ctx.secretVars.has(v)))) {
+		if (!ctx.opRun) return ask("expands a secret-looking variable");
+		// op run masks these values as they are, so only printing or transforming one matters.
+		const inArgs = segment.full.some((w) => expandedVars(w.live).some((v) => isSecretVar(v) || ctx.secretVars.has(v)));
+		if (inArgs && COMPARES.has(cmd) && !ctx.tracing) return undefined;
+		const sink = ctx.tracing ? { ...CONSUMED, printed: true } : fedTo(segment, ctx);
+		if (sink.printed) return ask("prints a secret-looking variable");
+		remember(sink, ctx.secretVars, ctx);
+	}
+	return undefined;
+}
+// Names safe to print: nothing that hints at a credential, or a URL that may embed one.
+const plainVar = (name: string): boolean =>
+	/^[A-Za-z_][A-Za-z0-9_]*$/.test(name) && !/TOKEN|SECRET|PASS|PWD|KEY|CRED|AUTH|COOKIE|SESSION|URL|URI|DSN|CONN/i.test(name);
+
+/** The arguments that could be files: grep's pattern is text to look for, not a path. */
+function fileArgs(cmd: string, args: string[]): string[] {
+	if (!/^(?:e|f)?grep$|^rg$/.test(cmd) || args.some((w) => /^-[A-Za-z]*[ef]|^--(?:regexp|file|files)\b/.test(w))) return args;
+	const pattern = args.findIndex((w) => !w.startsWith("-"));
+	return args.filter((_, i) => i !== pattern);
+}
+
+// ssh options that take a value, so the next word is not the host.
+const SSH_VALUE_FLAG = /^-[A-Za-z]*[bcDEeFIiJLlmOopQRSWw]$/;
+
+/** Commands hidden inside this one: a shell's -c string or stdin, and what ssh runs remotely. */
+function nestedCommands({ words, heredocs, pipedTo }: Segment): string[] {
+	const [cmd] = words;
+	const nested: string[] = [];
+	words.forEach((w, i) => {
+		if (!SHELLS.has(basename(w))) return;
+		const flag = words.findIndex((x, j) => j > i && /^-[A-Za-z]*c$/.test(x));
+		if (flag > 0 && words[flag + 1]) nested.push(words[flag + 1]!);
+	});
+	if (cmd === "eval") nested.push(words.slice(1).join(" "));
+	if (cmd === "ssh") {
+		let host = 1;
+		while (words[host]?.startsWith("-")) host += SSH_VALUE_FLAG.test(words[host]!) ? 2 : 1;
+		nested.push(words.slice(host + 1).join(" "));
+	}
+	if (cmd === "ssh" || words.some((w) => SHELLS.has(basename(w))) || SHELLS.has(pipedTo?.words[0] ?? "")) nested.push(...heredocs);
+	return nested;
+}
+
+// Commands that run the command after them.
+const WRAPPERS = new Set(["timeout", "gtimeout", "nice", "caffeinate", "stdbuf", "xargs"]);
+
+function segmentVerdict(segment: Segment, ctx: Context, opRunChild = false): Verdict | undefined {
+	const { cwd } = ctx;
+	const { words, redirects } = segment;
+	const wrapped = WRAPPERS.has(words[0] ?? "") ? words.findIndex((w) => basename(w) === "op") : -1;
+	if (wrapped > 0) return segmentVerdict({ ...segment, words: words.slice(wrapped) }, ctx, opRunChild);
 	const [cmd, sub] = words;
 	const args = words.slice(1);
 
-	// Look inside `bash -c '...'` and `eval ...`, which hide a whole command in one word.
-	if (SHELLS.has(cmd!) && args[0] === "-c" && args[1]) return riskyBash(args[1], cwd);
-	if (cmd === "eval") return riskyBash(args.join(" "), cwd);
-
-	if (cmd === "op") {
-		// `op run` masks only 1Password values; the child can still print other secrets.
-		const child = sub === "run" ? args.slice(args.indexOf("--") + 1) : [];
-		return opVerdict(segment) ?? (args.includes("--") && child.length ? riskyBash(child.join(" "), cwd) : undefined);
+	// op run hands its child to the check below, which knows the child's secrets are 1Password's.
+	const isOpRun = basename(cmd ?? "") === "op";
+	const runsIn = SHELLS.has(segment.pipedTo?.words[0] ?? "") ? segment.pipedTo! : segment;
+	for (const command of isOpRun ? [] : nestedCommands(segment)) {
+		const verdict = commandVerdict(command, { ...ctx, shown: sinkOf(runsIn, ctx).printed, opRun: ctx.opRun || opRunChild });
+		if (verdict) return verdict;
+	}
+	if (cmd === "set") {
+		const flags = args.join(" ");
+		if (/(?:^| )-[a-z]*x|-o xtrace/.test(flags)) ctx.tracing = true;
+		if (/(?:^| )\+[a-z]*x|\+o xtrace/.test(flags)) ctx.tracing = false;
 	}
 
-	if (!HARMLESS.has(cmd!) && args.some((w) => isSecretPath(w, cwd))) {
-		return ask(`touches a secret file (${args.find((w) => isSecretPath(w, cwd))})`);
+	if (cmd && basename(cmd) === "op") {
+		// op run masks only 1Password values; the child can still print other secrets.
+		const child = sub === "run" && args.includes("--") ? args.slice(args.indexOf("--") + 1) : [];
+		const verdict = opVerdict(segment, ctx);
+		if (verdict || child.length === 0) return verdict;
+		return segmentVerdict({ ...segment, words: stripPrefixes(child.map((text) => ({ text, live: "", owner: segment }))).map((w) => w.text) }, ctx, true);
 	}
-	if ((cmd === "env" || cmd === "printenv" || cmd === "set") && args.every((w) => w.startsWith("-"))) {
-		return ask("dumps the environment");
+
+	const shownPaths = HARMLESS.has(cmd!) || hidesValues(words) || (cmd === "find" && !args.some((w) => /^-(?:exec|ok|delete)/.test(w))) ? [] : fileArgs(cmd ?? "", args);
+	const secretFile = [...shownPaths, ...redirects.map((r) => r.target)].find((w) => isSecretPath(w, cwd));
+	if (secretFile) return ask(`touches a secret file (${secretFile})`);
+
+	// Any argument to set changes shell options or positional parameters; only a bare set prints.
+	const dumps =
+		((cmd === "env" || cmd === "printenv") && args.every((w) => w.startsWith("-") || w.includes("="))) ||
+		((cmd === "set" || cmd === "export" || cmd === "declare") && args.length === 0);
+	const prints =
+		(cmd === "printenv" && !args.every((w) => w.startsWith("-") || plainVar(w))) ||
+		(cmd === "export" && has(args, "-p")) ||
+		(cmd === "declare" && (shortFlag(args, "p") || (shortFlag(args, "x") && args.every((w) => w.startsWith("-")))));
+	if (dumps || prints) {
+		const sink = sinkOf(segment, ctx, true);
+		if (sink.printed) return ask(dumps ? "dumps the environment" : "prints environment variables");
+		remember(sink, ctx.secretVars, ctx);
 	}
-	if (cmd === "printenv" || (cmd === "export" && has(args, "-p")) || (cmd === "declare" && has(args, "-x", "-p"))) {
-		return ask("prints environment variables");
-	}
-	if (/\$\{?[A-Za-z_]*(?:TOKEN|SECRET|PASSWORD|API_?KEY|ACCESS_?KEY)[A-Za-z_]*/i.test(words.join(" "))) {
-		return ask("expands a secret-looking variable");
-	}
+	const use = usesSecret(segment, ctx);
+	if (use) return use;
 	if (cmd === "security" && /^find-(?:generic|internet)-password$/.test(sub ?? "")) return ask("reads the macOS keychain");
 	if (cmd === "gh" && sub === "auth" && has(args, "token")) return ask("prints the GitHub token");
 	if (cmd === "gcloud" && args.some((w) => /print-(?:access|identity)-token/.test(w))) return ask("prints a cloud token");
-	if (cmd === "aws" && sub === "configure" && has(args, "get", "export-credentials")) return ask("prints AWS credentials");
+	if (cmd === "aws" && sub === "configure" && (has(args, "export-credentials") || (has(args, "get") && !has(args, "region", "output")))) return ask("prints AWS credentials");
 	// Secret managers, whose whole job here is to print the value.
 	if (cmd === "aws" && sub === "secretsmanager" && has(args, "get-secret-value")) return ask("prints a secret from AWS Secrets Manager");
 	if (cmd === "aws" && sub === "ssm" && has(args, "--with-decryption")) return ask("prints decrypted SSM parameters");
@@ -252,9 +625,14 @@ function segmentVerdict(segment: Segment, cwd: string): Verdict | undefined {
 
 /** What to do with a bash command: block it, ask the user, or (undefined) let it run. A block wins. */
 export function riskyBash(command: string, cwd: string): Verdict | undefined {
+	return commandVerdict(command, { cwd, shown: true, opRun: false, tracing: false, secretVars: new Set(), opVars: new Set(), opFiles: new Set() });
+}
+
+function commandVerdict(command: string, ctx: Context): Verdict | undefined {
 	let first: Verdict | undefined;
 	for (const segment of segments(command)) {
-		const verdict = segmentVerdict(segment, cwd);
+		trackAssignments(segment, ctx);
+		const verdict = segmentVerdict(segment, ctx);
 		if (verdict?.action === "block") return verdict;
 		first ??= verdict;
 	}

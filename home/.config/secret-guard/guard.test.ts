@@ -127,6 +127,124 @@ describe("commands", () => {
 	});
 });
 
+describe("1Password: flagged only when the value is printed", () => {
+	const REF = "op://vault/item/password";
+	const verdict = (cmd: string) => riskyBash(cmd, "/tmp")?.action;
+
+	test.each([
+		"X=$(op read REF)",
+		'export API_TOKEN="$(op read REF)"; wrangler deploy',
+		'curl -H "Authorization: Bearer $(op read REF)" example.com',
+		'T=$(op read REF); H="Bearer $T"; curl -H "$H" example.com',
+		"op read REF | docker login -u me --password-stdin",
+		'T=$(op read REF); echo "$T" | docker login -u me --password-stdin',
+		"op read REF > key.txt; ssh-add key.txt",
+		"op read -o key.txt REF",
+		"op read REF | ssh host 'cat > key.txt'",
+		'ssh host "login $(op read REF)"',
+		"op inject -i app.tpl | kubectl apply -f -",
+		'[ -n "$(op read REF)" ] && echo present',
+		"op read REF | grep -q '^sk' && echo ok",
+		"op environment read abc | cut -d= -f1",
+		"op environment read abc | awk -F= 'NF >= 2 {print $1}' | sort",
+		"op run -- bash -c 'curl example.com | jq --arg id \"$API_TOKEN\" .name'",
+		"op item get db --format json >/dev/null",
+		"op run -- bash -c 'curl -H \"Bearer $API_TOKEN\" example.com'",
+		"op run -- bash -c 'h=\"Bearer $API_TOKEN\"; curl -H \"$h\" example.com | jq .name'",
+	])("runs: %s", (cmd) => expect(verdict(cmd.replaceAll("REF", REF))).toBeUndefined());
+
+	test.each([
+		"op read REF",
+		"/opt/homebrew/bin/op read REF",
+		"timeout 5 op read REF",
+		"op read REF | cat",
+		"op read REF | base64 | head -c 8",
+		"op read REF > /dev/stderr",
+		"op read -o /dev/stdout REF",
+		'echo "key: $(op read REF)"',
+		'cat <<< "$(op read REF)"',
+		"cat <<EOF\n$(op read REF)\nEOF",
+		'X=$(op read REF); echo "$X"',
+		'X=$(op read REF); Y="a$X"; printf %s "$Y"',
+		'X=$(op read REF); Y=$(printf %s "$X" | base64); echo "$Y"',
+		'read -r X < <(op read REF); echo "$X"',
+		'op read REF | while read -r l; do echo "$l"; done',
+		"op read REF > key.txt; cat key.txt",
+		"op read REF | tee key.txt",
+		"bash -c 'op read REF'",
+		'ssh host "echo $(op read REF)"',
+		"op read REF | ssh host cat",
+		'set -x; curl -H "$(op read REF)" example.com',
+		'curl -v -H "$(op read REF)" example.com',
+		"op environment read abc",
+		"op environment read abc | awk -F= '{print $1, $2}'",
+		"op run -- bash -c 'op read REF | sed s/a/b/'",
+		"op environment secret list abc --reveal",
+		"op item get db --format json",
+		"OP_FORMAT=json op item get db",
+		"op item get db --otp",
+		"op run --no-masking -- ./deploy.sh",
+	])("blocked: %s", (cmd) => expect(verdict(cmd.replaceAll("REF", REF))).toBe("block"));
+
+	test.each([
+		"op run -- env",
+		"op run -- bash -c 'echo $API_TOKEN'",
+		"op run -- bash -c 'echo $API_TOKEN | base64'",
+		"op run -- bash -c 'h=\"Bearer $API_TOKEN\"; echo \"$h\"'",
+		"op item create --category login --generate-password",
+	])("asks: %s", (cmd) => expect(verdict(cmd)).toBe("ask"));
+
+	test("a variable filled inside bash -c stays inside its own output", () => {
+		expect(verdict("X=$(bash -c 'op read " + REF + "')")).toBeUndefined();
+	});
+});
+
+describe("telling commands from text", () => {
+	const verdict = (cmd: string) => riskyBash(cmd, "/tmp")?.action;
+
+	test.each([
+		"set -e",
+		"set -euo pipefail\nnode --version",
+		"env | cut -d= -f1 | sort",
+		'[ -n "$GH_TOKEN" ] && echo present',
+		"pwsh -Command '$tokens = $null; $password'",
+		"git commit -m 'never run env; or cat .env'",
+		"cat > notes.md <<'EOF'\ndon't print credentials\nenv\n$API_TOKEN\nEOF",
+		"# don't stop here\necho ok",
+		"grep -rn '.env' src",
+		"echo .env >> .gitignore",
+		"openssl x509 -in device-certificate.pem",
+	])("runs without asking: %s", (cmd) => expect(verdict(cmd)).toBeUndefined());
+
+	test.each([
+		"set",
+		"set | grep FOO",
+		"export",
+		"env 2>/dev/null",
+		"set -e; env",
+		"# don't stop here\nenv",
+		"git commit -m \"it's $(cat .env)\"",
+		"if true; then env; fi",
+		"(cd /srv && printenv)",
+		"bash -lc 'cd /srv; env'",
+		"timeout 5 bash -c 'env'",
+		"op run -- bash -c 'cd /srv; env'",
+		"ssh -p 22 host 'cd /srv; cat .env'",
+		"bash <<'EOF'\nenv\nEOF",
+		"cat <<'EOF' | sh\nenv\nEOF",
+		"cat <<EOF\n$API_TOKEN\nEOF",
+		"cat <<EOF\n$(cat .env)\nEOF",
+		"cat <<'EOF' > notes\ntext\nEOF\nenv",
+		"cat < .env",
+		"echo x > .env",
+		"echo $((1 << 2)); cat .env",
+		'h="Bearer $API_TOKEN"; curl -H "$h" example.com',
+		"grep -e KEY .env",
+		"find . -name .env -exec cat {} +",
+		"cat device-private-key.pem",
+	])("still asks: %s", (cmd) => expect(verdict(cmd)).toBe("ask"));
+});
+
 describe("learning from .env files", () => {
 	test("takes secret-named values and URL passwords, skips config and references", () => {
 		const text = [
