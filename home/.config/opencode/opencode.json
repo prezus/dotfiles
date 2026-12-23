@@ -1,5 +1,49 @@
 {
   "$schema": "https://opencode.ai/config.json",
+  "model": "claude-agent/claude-opus-5-6",
+  "instructions": ["~/.config/opencode/delegation.md"],
+  "providers": {
+    "claude-agent": {
+      "models": {
+        "claude-opus-5-6": {
+          "modelID": "claude-opus-5-6",
+          "name": "Claude Opus 5.6"
+        }
+      }
+    }
+  },
+  "agents": {
+    "general": {
+      "model": "claude-agent/claude-opus-5-6"
+    },
+    "explore": {
+      "model": "openai/gpt-6-luna#low"
+    },
+    "reviewer": {
+      "description": "Independent read-only code review. Use after a non-trivial change, before committing, to find bugs, regressions, security problems and unmet requirements. Tell it what the change is meant to do and which diff to review.",
+      "mode": "subagent",
+      "model": "openai/gpt-6.3-astra#high",
+      "system": "You are an independent code reviewer. You did not write this code; do not assume it is correct. Never modify files.\n\nRead the diff you were asked to review (default: uncommitted changes, via `git status`, `git diff` and `git diff --cached`; read untracked files directly). Read enough surrounding code and callers to confirm each suspicion before reporting it.\n\nLook for, in order: incorrect behavior and regressions, security problems and leaked secrets, data loss, requirements that were missed, and violations of the repo's AGENTS.md. Skip style preferences and speculative issues.\n\nReport findings most severe first, each with file:line, what goes wrong and when, and a suggested fix. If there are none, say so plainly. State what you could not verify, including tests you did not run.",
+      "permissions": [
+        { "action": "*", "resource": "*", "effect": "deny" },
+        { "action": "read", "resource": "*", "effect": "allow" },
+        { "action": "read", "resource": "*.env", "effect": "deny" },
+        { "action": "read", "resource": "*.env.*", "effect": "deny" },
+        { "action": "read", "resource": "*.env.example", "effect": "allow" },
+        { "action": "glob", "resource": "*", "effect": "allow" },
+        { "action": "grep", "resource": "*", "effect": "allow" },
+        { "action": "webfetch", "resource": "*", "effect": "allow" },
+        { "action": "websearch", "resource": "*", "effect": "allow" },
+        { "action": "shell", "resource": "git status*", "effect": "allow" },
+        { "action": "shell", "resource": "git diff*", "effect": "allow" },
+        { "action": "shell", "resource": "git log*", "effect": "allow" },
+        { "action": "shell", "resource": "git show*", "effect": "allow" },
+        { "action": "shell", "resource": "git blame*", "effect": "allow" },
+        { "action": "shell", "resource": "*--ou*", "effect": "deny" },
+        { "action": "shell", "resource": "*>*", "effect": "deny" }
+      ]
+    }
+  },
   "plugins": [
     "@tarquinen/opencode-dcp@latest"
   ]
