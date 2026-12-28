@@ -8,7 +8,7 @@
  *
  * 1. tool_call: risky commands (printing a secret, dumping the environment,
  *    reading another terminal's screen, destroying work) ask first, and are blocked
- *    when there is no UI. In a Rex pane the question also opens as a Rex popup; the
+ *    when there is no UI. In a Rex pane the question also opens in a floating window; the
  *    first answer counts. A whole-file `write` over an existing secret file is
  *    blocked outright: the agent may have read it masked, and writing that back
  *    would replace real values with the mask.
@@ -75,7 +75,7 @@ const ALLOW = "Allow once";
 const BLOCK = "Block";
 const SHOW = "Show the whole command";
 
-/** Asks in the terminal and, in a Rex pane, in a Rex popup too. Both start on Block, so a stray Enter approves nothing. */
+/** Asks in the terminal and, in a Rex pane, in a floating window too. Both start on Block, so a stray Enter approves nothing. */
 async function approved(ctx: ExtensionContext, verdict: Verdict, detail: string): Promise<boolean> {
 	const { theme } = ctx.ui;
 	const lines = commandLines(detail, verdict.findings);
@@ -106,8 +106,7 @@ async function approved(ctx: ExtensionContext, verdict: Verdict, detail: string)
 		return choice === ALLOW ? "allow" : "block";
 	};
 	try {
-		const title = `pi: ${reasons[0]}${reasons.length > 1 ? ` (+${reasons.length - 1} more)` : ""}`;
-		return (await Promise.race([inTerminal(), askInRex(title, lines, signal)])) === "allow";
+		return (await Promise.race([inTerminal(), askInRex({ agent: "pi", cwd: ctx.cwd, reasons, lines }, signal)])) === "allow";
 	} finally {
 		done.abort();
 	}

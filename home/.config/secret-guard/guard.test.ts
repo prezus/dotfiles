@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { REDACTED, commandLines, createLineMasker, excerpt, maskDeep, maskText, riskyBash } from "./guard.ts";
 import { digest, loadKnown, tokensOf, type ValuesFile } from "./known.ts";
 import { envSecrets } from "./learn.ts";
-import { popupRows } from "./rex.ts";
+import { draw, firstScroll, press, type State } from "./window.ts";
 
 const githubToken = "ghp" + "_" + "a1B2c3D4e5".repeat(4);
 // No known format: only masking by value can catch it.
@@ -295,14 +295,44 @@ describe("showing a command", () => {
 	test("control characters cannot rewrite the prompt", () => {
 		expect(lines("sudo id \x1b[2K\r# \u202eharmless")[0]!.text).toBe("sudo id \\u{1b}[2K\\u{d}# \\u{202e}harmless");
 	});
+});
 
-	test("the Rex popup starts on Block, and only allows what it shows in full", () => {
-		const text = "sudo " + "x".repeat(200);
-		const rows = popupRows(lines(text));
-		// Rex refuses a list with two rows of the same id.
-		expect(rows.map((r) => r.id)).toEqual(["block", "allow", "line 1.0", "line 1.1", "line 1.2"]);
-		expect(rows.slice(2).map((r) => r.title).join("")).toBe(text);
-		expect(popupRows(lines("sudo id\n".repeat(20))).map((r) => r.id)).toEqual(["block", "review"]);
+describe("the approval window", () => {
+	const request = (cmd: string) => ({ agent: "pi", cwd: "/srv", reasons: ["runs as administrator"], lines: commandLines(cmd, riskyBash(cmd, "/tmp")?.findings) });
+	const start: State = { choice: "block", scroll: 0 };
+	const plain = (rows: string[]) => rows.map((r) => Bun.stripANSI(r));
+
+	test("only moving to Allow, or clicking it, approves", () => {
+		const screen = draw(request("sudo id"), start, 80, 24);
+		const allow = screen.buttons.find((b) => b.answer === "allow")!;
+		const click = (x: number, y: number) => press(`\x1b[<0;${x};${y}M`, start, screen);
+		expect(press("\r", start, screen)).toBe("block");
+		expect(press("yes allow a", start, screen)).toEqual(start);
+		expect(press("\x1b", start, screen)).toBe("block");
+		expect(press("\x1b[C\r", start, screen)).toBe("allow");
+		expect(click(allow.from, screen.buttonRow)).toBe("allow");
+		expect(click(allow.from, screen.buttonRow - 1)).toEqual(start);
+		expect(plain(screen.rows)[screen.buttonRow - 1]!.slice(allow.from - 1, allow.to)).toContain("Allow once");
+	});
+
+	test("the whole command can be read, and it fits the window", () => {
+		const cmd = [...Array(40).keys()].map((i) => `echo ${i} ${"x".repeat(i * 4)}`).join("\n") + "\nsudo id";
+		const seen = new Map<number, string>();
+		const { maxScroll } = draw(request(cmd), start, 60, 20);
+		for (let scroll = 0; scroll <= maxScroll; scroll++) {
+			const { rows } = draw(request(cmd), { ...start, scroll }, 60, 20);
+			expect(rows.length).toBeLessThanOrEqual(20);
+			for (const row of plain(rows)) expect(Bun.stringWidth(row)).toBeLessThanOrEqual(60);
+			plain(rows).filter((row) => row.startsWith("  │")).forEach((row, i) => seen.set(scroll + i, row));
+		}
+		const text = [...seen.values()].join("").replace(/[^x]/g, "").length;
+		expect(text).toBe(cmd.replace(/[^x]/g, "").length);
+	});
+
+	test("it opens with the risky line in view", () => {
+		const long = request("ls\n".repeat(50) + "sudo id");
+		const { rows } = draw(long, { ...start, scroll: firstScroll(long, 80) }, 80, 24);
+		expect(plain(rows).some((r) => r.includes("▶ 51 │ sudo id"))).toBe(true);
 	});
 });
 
