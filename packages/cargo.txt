@@ -13,4 +13,6 @@ dioxus-cli
 esp-generate
 espflash
 espup
+# Web scraping for agents, via the firecrawl-local skill in prezus/skills.
+firecrawl-local
 ldproxy

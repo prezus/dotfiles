@@ -108,6 +108,7 @@ reports any client that is missing one or needs sign-in. An entry with `headers`
 `oauth`, `env` or a `command` is never copied, so keep credentials out of it.
 
 - **`executor`**: `https://executor.decepticon.io/mcp`, the gateway every agent uses
-  for hosted tools (Outline, and Firecrawl once it runs). OAuth applies, so each machine signs in once with
+  for hosted tools (Outline). Firecrawl is not one: agents run the `firecrawl-local`
+  CLI, through the skill of that name. OAuth applies, so each machine signs in once with
   `pi mcp login executor`. Tokens go to `agent/mcp-auth.json`, which stays local.
   `pi mcp list` checks it.
