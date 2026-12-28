@@ -12,6 +12,9 @@ idiomatic_version_file_enable_tools = ["node"]
 minimum_release_age_excludes = ["claude", "opencode", "pi"]
 
 [tools]
+# For Blood projects. The dotfiles CLI ignores this copy: it is built with the
+# version pinned in cli/package.blood, so an upgrade here cannot break it.
+blood = "latest"
 claude = { version = "latest", os = ["linux"] }
 codex = "latest"
 gh = "latest"
