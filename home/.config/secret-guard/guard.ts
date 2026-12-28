@@ -6,6 +6,7 @@
  * rule added here guards both. It has no agent imports and no side effects.
  *
  * - riskyBash(): commands to refuse or ask about before they run.
+ * - commandLines() / excerpt(): the command as the person approving it should see it.
  * - isSecretPath(): files whose contents are secrets.
  * - maskText() / maskDeep(): what to hide in anything headed for the model, by
  *   known token format and by the real values `learn.ts` recorded (known.ts).
@@ -91,7 +92,10 @@ export function isSecretPath(raw: string, cwd: string): boolean {
 
 
 // Leading words that change nothing about what the rest of the segment does.
-const PREFIXES = new Set(["sudo", "command", "exec", "time", "nohup", "if", "then", "else", "elif", "while", "until", "do", "!", "{"]);
+const PREFIXES = new Set(["command", "exec", "time", "nohup", "if", "then", "else", "elif", "while", "until", "do", "!", "{"]);
+// Commands that run another one as root, and their flags that take the next word as a value.
+const ADMIN = new Set(["sudo", "doas", "pkexec"]);
+const ADMIN_VALUE_FLAG = /^(?:-[A-Za-z]*[ugpCTURDrt]|--(?:user|group|prompt|chdir|chroot|host|close-from|command-timeout|other-user|role|type))$/;
 // Commands that can name a secret file without revealing or changing it.
 const HARMLESS = new Set(["ls", "test", "[", "[[", "stat", "file", "realpath", "dirname", "basename", "echo", "printf"]);
 const SHELLS = new Set(["bash", "sh", "zsh", "fish"]);
@@ -119,15 +123,29 @@ interface Segment {
 	into?: Word;
 	/** The command this segment's stdout is piped into, if any. */
 	pipedTo?: Segment;
+	/** Run through sudo or the like. */
+	admin: boolean;
+	/** Where the segment is in the command. */
+	start: number;
+	end: number;
 }
 
 function stripPrefixes(words: Word[]): Word[] {
 	let k = 0;
-	while (k < words.length && (/^[A-Za-z_][A-Za-z0-9_]*\+?=/.test(words[k]!.text) || PREFIXES.has(words[k]!.text))) k++;
-	// env FOO=1 cmd runs cmd; a bare env (or with only flags) dumps the environment.
-	if (words[k]?.text === "env" && words.slice(k + 1).some((w) => !w.text.startsWith("-") && !w.text.includes("="))) {
-		k++;
-		while (k < words.length && (words[k]!.text.startsWith("-") || words[k]!.text.includes("="))) k++;
+	while (k < words.length) {
+		const { text } = words[k]!;
+		if (/^[A-Za-z_][A-Za-z0-9_]*\+?=/.test(text) || PREFIXES.has(text)) {
+			k++;
+		} else if (ADMIN.has(basename(text))) {
+			k++;
+			while (words[k]?.text.startsWith("-")) k += ADMIN_VALUE_FLAG.test(words[k]!.text) ? 2 : 1;
+		} else if (text === "env" && words.slice(k + 1).some((w) => !w.text.startsWith("-") && !w.text.includes("="))) {
+			// env FOO=1 cmd runs cmd; a bare env (or with only flags) dumps the environment.
+			k++;
+			while (k < words.length && (words[k]!.text.startsWith("-") || words[k]!.text.includes("="))) k++;
+		} else {
+			break;
+		}
 	}
 	return words.slice(k);
 }
@@ -140,6 +158,8 @@ function stripPrefixes(words: Word[]): Word[] {
 function segments(src: string): Segment[] {
 	const out: Segment[] = [];
 	const pending: { delimiter: string; quoted: boolean; tabs: boolean; segment: Segment }[] = [];
+	// Where the text being read starts in src: a heredoc body is read on its own.
+	let base = 0;
 
 	/** Reads text the shell expands but does not split: a double-quoted string or a heredoc body. */
 	function expanding(text: string, i: number, close: string | undefined, word: Word): number {
@@ -175,7 +195,7 @@ function segments(src: string): Segment[] {
 
 	/** Reads commands up to the closing character; returns the index after it. */
 	function commands(text: string, i: number, close: string | undefined, into?: Word): number {
-		const blank = (): Segment => ({ words: [], full: [], live: "", assigns: [], redirects: [], heredocs: [], into });
+		const blank = (): Segment => ({ words: [], full: [], live: "", assigns: [], redirects: [], heredocs: [], into, admin: false, start: -1, end: -1 });
 		let segment = blank();
 		let words: Word[] = [];
 		let word: Word | undefined;
@@ -202,6 +222,10 @@ function segments(src: string): Segment[] {
 			segment.full = kept;
 			segment.assigns = words.slice(0, words.length - kept.length).filter((w) => /^\w+\+?=/.test(w.text));
 			segment.live += " " + kept.map((w) => w.live).join(" ");
+			const dropped = words.slice(0, words.length - kept.length).map((w) => w.text);
+			// sudo -k only forgets the last approval.
+			segment.admin = dropped.some((w) => ADMIN.has(basename(w))) && !(kept.length === 0 && has(dropped, "-k", "-K", "--reset-timestamp", "--remove-timestamp"));
+			segment.end = base + Math.min(i, text.length);
 			const empty = words.length === 0 && segment.redirects.length === 0;
 			if (!empty) {
 				if (upstream) upstream.pipedTo = segment;
@@ -215,6 +239,7 @@ function segments(src: string): Segment[] {
 
 		while (i < text.length) {
 			const c = text[i]!;
+			if (segment.start < 0 && !/[\s;&|()]/.test(c)) segment.start = base + i;
 			if (c === close) {
 				endSegment();
 				return i + 1;
@@ -282,6 +307,8 @@ function segments(src: string): Segment[] {
 	function heredocBodies(text: string, i: number): number {
 		for (const { delimiter, quoted, tabs, segment } of pending.splice(0)) {
 			let body = "";
+			const outer = base;
+			const start = base + i;
 			while (i < text.length) {
 				const end = text.indexOf("\n", i);
 				const line = text.slice(i, end < 0 ? text.length : end);
@@ -292,7 +319,9 @@ function segments(src: string): Segment[] {
 			segment.heredocs.push(body);
 			if (quoted) continue;
 			const word: Word = { text: "", live: "", owner: segment };
+			base = start;
 			expanding(body, 0, undefined, word);
+			base = outer;
 			segment.live += " " + word.live;
 		}
 		return i;
@@ -316,7 +345,10 @@ function hidesValues(words: string[]): boolean {
 const shortFlag = (words: string[], letter: string) => words.some((w) => /^-[A-Za-z]+$/.test(w) && w.includes(letter));
 const DANGEROUS_RM_TARGET = /^(?:\/|~\/?|\$HOME\/?|\/Users\/?|\/home\/?|\*|\.\.?\/?|\.git\/?)$/;
 
-export type Verdict = { action: "block" | "ask"; reason: string };
+/** One thing wrong with a command, and the part of it (from start to end) that does it. */
+export type Finding = { reason: string; start: number; end: number };
+/** reason joins every finding's, for the agent; a file verdict has no findings. */
+export type Verdict = { action: "block" | "ask"; reason: string; findings?: Finding[] };
 const block = (reason: string): Verdict => ({ action: "block", reason });
 const ask = (reason: string): Verdict => ({ action: "ask", reason });
 
@@ -623,20 +655,64 @@ function segmentVerdict(segment: Segment, ctx: Context, opRunChild = false): Ver
 	return undefined;
 }
 
+// Commands for which "sudo" as an argument is text, or the name of something to look up.
+const NAMES_COMMANDS = new Set([...HARMLESS, ...DISPLAYS, "for", "which", "type", "whereis", "man", "info", "tldr", "git", "brew", "pacman", "yay", "apt"]);
+
+/** Root access: sudo in front, behind a wrapper (xargs sudo, find -exec sudo), or AppleScript's own prompt. */
+function adminVerdict({ admin, words }: Segment): Verdict | undefined {
+	const [cmd = "", ...args] = words;
+	const wrapped = !cmd.startsWith("-") && !NAMES_COMMANDS.has(cmd) && args.some((w) => ADMIN.has(basename(w)));
+	const script = cmd === "osascript" && args.some((w) => /with administrator privileges/i.test(w));
+	return admin || wrapped || script ? ask("runs as administrator") : undefined;
+}
+
 /** What to do with a bash command: block it, ask the user, or (undefined) let it run. A block wins. */
 export function riskyBash(command: string, cwd: string): Verdict | undefined {
 	return commandVerdict(command, { cwd, shown: true, opRun: false, tracing: false, secretVars: new Set(), opVars: new Set(), opFiles: new Set() });
 }
 
 function commandVerdict(command: string, ctx: Context): Verdict | undefined {
-	let first: Verdict | undefined;
+	const findings: Finding[] = [];
 	for (const segment of segments(command)) {
 		trackAssignments(segment, ctx);
-		const verdict = segmentVerdict(segment, ctx);
-		if (verdict?.action === "block") return verdict;
-		first ??= verdict;
+		const { start, end } = segment;
+		for (const verdict of [adminVerdict(segment), segmentVerdict(segment, ctx)]) {
+			// A nested command's findings are shown at the command that contains it.
+			const found = (verdict?.findings ?? (verdict ? [verdict] : [])).map(({ reason }) => ({ reason, start, end }));
+			if (verdict?.action === "block") return { ...verdict, findings: found };
+			for (const f of found) if (!findings.some((g) => g.reason === f.reason && g.start === f.start)) findings.push(f);
+		}
 	}
-	return first;
+	if (findings.length === 0) return undefined;
+	return { action: "ask", reason: [...new Set(findings.map((f) => f.reason))].join("; it also "), findings };
+}
+
+export type CommandLine = { number: number; text: string; risky: boolean };
+
+/** The command line by line, with invisible characters spelled out so they can't disguise it. */
+export function commandLines(command: string, findings: Finding[] = []): CommandLine[] {
+	let at = 0;
+	return command.trimEnd().split("\n").map((line, i) => {
+		const start = at;
+		const end = (at += line.length + 1) - 1;
+		return {
+			number: i + 1,
+			text: line.replace(/\t/g, "  ").replace(/[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/gu, (c) => `\\u{${c.codePointAt(0)!.toString(16)}}`),
+			risky: findings.some((f) => f.start <= end && f.end > start),
+		};
+	});
+}
+
+/** The risky lines with one line around each. A number stands for that many lines left out. */
+export function excerpt(lines: CommandLine[], whole = 8): (CommandLine | number)[] {
+	if (lines.length <= whole) return lines;
+	const out: (CommandLine | number)[] = [];
+	lines.forEach((line, i) => {
+		if ([i - 1, i, i + 1].some((j) => lines[j]?.risky)) out.push(line);
+		else if (typeof out.at(-1) === "number") out[out.length - 1] = (out.at(-1) as number) + 1;
+		else out.push(1);
+	});
+	return out;
 }
 
 // 1Password values have no fixed format, so known-format redaction misses them.

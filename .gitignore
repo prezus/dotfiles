@@ -138,6 +138,7 @@ home*/.config/secret-guard/*
 !home*/.config/secret-guard/guard.ts
 !home*/.config/secret-guard/known.ts
 !home*/.config/secret-guard/learn.ts
+!home*/.config/secret-guard/rex.ts
 !home*/.config/secret-guard/guard.test.ts
 # The OpenCode adapter, autoloaded from plugins/ (the folder name matches **/*secret* too).
 !home*/.config/opencode/plugins/secret-guard/

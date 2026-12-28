@@ -28,7 +28,7 @@
 import { Plugin } from "@opencode/plugin";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
-import { expandHome, isSecretPath, maskDeep, maskText, riskyBash, usesOp, type Verdict } from "../../../secret-guard/guard.ts";
+import { commandLines, expandHome, isSecretPath, maskDeep, maskText, riskyBash, usesOp, type Verdict } from "../../../secret-guard/guard.ts";
 import { loadKnown } from "../../../secret-guard/known.ts";
 
 const known = loadKnown();
@@ -57,6 +57,13 @@ function fileVerdict(tool: string, input: unknown, cwd: string): { verdict: Verd
 	return { detail: path, verdict: { action: "ask", reason: `${exists ? "edits" : "creates"} the secret file ${path}` } };
 }
 
+/** Why it asks, and in a longer command which lines to look at. */
+function explain(verdict: Verdict, detail: string): string {
+	const lines = commandLines(detail, verdict.findings);
+	const risky = lines.length > 1 ? lines.filter((l) => l.risky).map((l) => `\nline ${l.number}: ${l.text}`) : [];
+	return `secret-guard: this ${verdict.reason}${risky.join("")}`;
+}
+
 export default Plugin.define({
 	id: "dotfiles.secret-guard",
 	async setup(ctx) {
@@ -81,7 +88,7 @@ export default Plugin.define({
 				source: { type: "tool", messageID: event.messageID, id: event.id },
 				action: ACTION,
 				resources: [found.detail],
-				metadata: { reason: `secret-guard: this ${found.verdict.reason}` },
+				metadata: { reason: explain(found.verdict, found.detail) },
 			});
 		});
 

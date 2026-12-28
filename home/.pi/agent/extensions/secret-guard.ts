@@ -8,7 +8,8 @@
  *
  * 1. tool_call: risky commands (printing a secret, dumping the environment,
  *    reading another terminal's screen, destroying work) ask first, and are blocked
- *    when there is no UI. A whole-file `write` over an existing secret file is
+ *    when there is no UI. In a Rex pane the question also opens as a Rex popup; the
+ *    first answer counts. A whole-file `write` over an existing secret file is
  *    blocked outright: the agent may have read it masked, and writing that back
  *    would replace real values with the mask.
  *
@@ -27,11 +28,13 @@
  * `bun ~/.config/secret-guard/learn.ts`, plus this process's secret env vars).
  */
 
-import { createLocalBashOperations, type BashOperations, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { createLocalBashOperations, type BashOperations, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import {
+	commandLines,
 	createLineMasker,
+	excerpt,
 	expandHome,
 	isSecretPath,
 	maskDeep,
@@ -41,6 +44,7 @@ import {
 	type Verdict,
 } from "../../../.config/secret-guard/guard.ts";
 import { loadKnown } from "../../../.config/secret-guard/known.ts";
+import { askInRex, type Answer } from "../../../.config/secret-guard/rex.ts";
 
 const known = loadKnown();
 
@@ -67,6 +71,48 @@ function maskedOperations(onMasked: (count: number) => void): BashOperations {
 	};
 }
 
+const ALLOW = "Allow once";
+const BLOCK = "Block";
+const SHOW = "Show the whole command";
+
+/** Asks in the terminal and, in a Rex pane, in a Rex popup too. Both start on Block, so a stray Enter approves nothing. */
+async function approved(ctx: ExtensionContext, verdict: Verdict, detail: string): Promise<boolean> {
+	const { theme } = ctx.ui;
+	const lines = commandLines(detail, verdict.findings);
+	const reasons = [...new Set(verdict.findings?.map((f) => f.reason) ?? [verdict.reason])];
+	const short = excerpt(lines);
+	const width = String(lines.length).length;
+
+	const prompt = (shown: typeof short) =>
+		[
+			// Pi reports the first line as what it waits for, and Rex can put that in a macOS notification.
+			theme.fg("warning", `secret-guard: allow this? It ${reasons[0]}`),
+			"\x1b[22m", // the prompt is bold by default
+			...reasons.slice(1).map((reason) => theme.fg("warning", `  • it also ${reason}`)),
+			...(reasons.length > 1 ? [""] : []),
+			...shown.map((line) => {
+				if (typeof line === "number") return theme.fg("warning", `    ⋯ ${line} more line${line === 1 ? "" : "s"} not shown`);
+				const text = `${String(line.number).padStart(width)} │ ${line.text}`;
+				return line.risky ? theme.fg("warning", `  ▶ ${text}`) : theme.fg("muted", `    ${text}`);
+			}),
+		].join("\n");
+
+	const done = new AbortController();
+	const signal = ctx.signal ? AbortSignal.any([done.signal, ctx.signal]) : done.signal;
+	const inTerminal = async (): Promise<Answer> => {
+		const hidden = short.some((line) => typeof line === "number");
+		let choice = await ctx.ui.select(prompt(short), hidden ? [BLOCK, ALLOW, SHOW] : [BLOCK, ALLOW], { signal, blockedKind: "permission" });
+		if (choice === SHOW) choice = await ctx.ui.select(prompt(lines), [BLOCK, ALLOW], { signal, blockedKind: "permission" });
+		return choice === ALLOW ? "allow" : "block";
+	};
+	try {
+		const title = `pi: ${reasons[0]}${reasons.length > 1 ? ` (+${reasons.length - 1} more)` : ""}`;
+		return (await Promise.race([inTerminal(), askInRex(title, lines, signal)])) === "allow";
+	} finally {
+		done.abort();
+	}
+}
+
 export default function (pi: ExtensionAPI) {
 	pi.on("tool_call", async (event, ctx) => {
 		let verdict: Verdict | undefined;
@@ -91,8 +137,7 @@ export default function (pi: ExtensionAPI) {
 		if (verdict.action === "block") return { block: true, reason: `BLOCKED by secret-guard: this ${verdict.reason}.` };
 		if (!ctx.hasUI) return { block: true, reason: `BLOCKED by secret-guard (no UI to confirm): this ${verdict.reason}.` };
 
-		const ok = await ctx.ui.confirm(`secret-guard: this ${verdict.reason}`, `${detail}\n\nAllow it?`);
-		return ok ? undefined : { block: true, reason: `BLOCKED by the user via secret-guard: this ${verdict.reason}. Ask the user how to proceed.` };
+		return (await approved(ctx, verdict, detail)) ? undefined : { block: true, reason: `BLOCKED by the user via secret-guard: this ${verdict.reason}. Ask the user how to proceed.` };
 	});
 
 	pi.on("tool_result", async (event, ctx) => {

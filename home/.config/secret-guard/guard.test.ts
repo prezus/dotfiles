@@ -4,9 +4,10 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { REDACTED, createLineMasker, maskDeep, maskText, riskyBash } from "./guard.ts";
+import { REDACTED, commandLines, createLineMasker, excerpt, maskDeep, maskText, riskyBash } from "./guard.ts";
 import { digest, loadKnown, tokensOf, type ValuesFile } from "./known.ts";
 import { envSecrets } from "./learn.ts";
+import { popupRows } from "./rex.ts";
 
 const githubToken = "ghp" + "_" + "a1B2c3D4e5".repeat(4);
 // No known format: only masking by value can catch it.
@@ -243,6 +244,66 @@ describe("telling commands from text", () => {
 		"find . -name .env -exec cat {} +",
 		"cat device-private-key.pem",
 	])("still asks: %s", (cmd) => expect(verdict(cmd)).toBe("ask"));
+});
+
+describe("administrator commands", () => {
+	const reasons = (cmd: string) => riskyBash(cmd, "/tmp")?.findings?.map((f) => f.reason) ?? [];
+	const ADMIN = "runs as administrator";
+
+	test.each([
+		"sudo true",
+		"sudo -n sfltool dumpbtm",
+		"/usr/bin/sudo -u root id",
+		"env A=1 sudo id",
+		"echo x | sudo tee /etc/hosts",
+		"timeout 5 sudo id",
+		"perl -e 'alarm 5; exec @ARGV' sudo id",
+		"find . -exec sudo rm {} +",
+		"bash -c 'sudo id'",
+		"ssh host sudo reboot",
+		"echo $(sudo id)",
+		"cat <<EOF\n$(sudo id)\nEOF",
+		"osascript -e 'do shell script \"id\" with administrator privileges'",
+	])("asks once: %s", (cmd) => expect(reasons(cmd)).toEqual([ADMIN]));
+
+	test.each(["sudo -k", "which sudo", "command -v sudo", "grep -rn sudo src", "git commit -m 'use sudo'", "man sudo", "ls /etc/sudoers.d"])(
+		"runs without asking: %s",
+		(cmd) => expect(reasons(cmd)).toEqual([]),
+	);
+
+	test("sudo's own flags do not hide what it runs", () => {
+		expect(reasons("sudo -n -u root rm -rf /")).toEqual([ADMIN, "recursively deletes a home, root, parent or .git directory"]);
+		expect(riskyBash("sudo -n op read op://v/i/p", "/tmp")?.action).toBe("block");
+	});
+});
+
+describe("showing a command", () => {
+	const lines = (cmd: string) => commandLines(cmd, riskyBash(cmd, "/tmp")?.findings);
+	const risky = (cmd: string) => lines(cmd).filter((l) => l.risky).map((l) => l.number);
+
+	test("marks the lines that ask, and only those", () => {
+		expect(risky("cd /srv\nsudo id; ls\necho done\ncat .env")).toEqual([2, 4]);
+		expect(risky("ls\nsudo cp a \\\n  b\nls")).toEqual([2, 3]);
+		expect(risky("cat <<EOF\nhello\n$(sudo id)\nEOF\nls")).toEqual([3]);
+	});
+
+	test("a long command is cut down to them, and says how much is missing", () => {
+		const cmd = [...Array(10).fill("ls"), "sudo id", ...Array(5).fill("ls")].join("\n");
+		expect(excerpt(lines(cmd)).map((l) => (typeof l === "number" ? -l : l.number))).toEqual([-9, 10, 11, 12, -4]);
+	});
+
+	test("control characters cannot rewrite the prompt", () => {
+		expect(lines("sudo id \x1b[2K\r# \u202eharmless")[0]!.text).toBe("sudo id \\u{1b}[2K\\u{d}# \\u{202e}harmless");
+	});
+
+	test("the Rex popup starts on Block, and only allows what it shows in full", () => {
+		const text = "sudo " + "x".repeat(200);
+		const rows = popupRows(lines(text));
+		// Rex refuses a list with two rows of the same id.
+		expect(rows.map((r) => r.id)).toEqual(["block", "allow", "line 1.0", "line 1.1", "line 1.2"]);
+		expect(rows.slice(2).map((r) => r.title).join("")).toBe(text);
+		expect(popupRows(lines("sudo id\n".repeat(20))).map((r) => r.id)).toEqual(["block", "review"]);
+	});
 });
 
 describe("learning from .env files", () => {
