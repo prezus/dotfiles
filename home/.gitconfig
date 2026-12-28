@@ -18,3 +18,8 @@
 # valid. Needs git 2.48+. See `git wt` (home/.local/bin/git-wt).
 [worktree]
 	useRelativePaths = true
+# GitHub over HTTPS: ask gh for the login. The empty helper first drops Homebrew's
+# osxkeychain default, which pops up a macOS Keychain prompt.
+[credential "https://github.com"]
+	helper =
+	helper = !gh auth git-credential
