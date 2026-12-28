@@ -5,18 +5,22 @@
   ~/.config/rex/prompt-split.lua for the whole login session. rex do exits when
   the Rex server goes away (app quit, update), and KeepAlive brings it back once
   the server is up again.
-  sh only expands $HOME: a plist can't, and this file is the same on every Mac.
+  Lua expands $HOME: a plist can't, and this file is the same on every Mac.
 -->
 <plist version="1.0">
 <dict>
   <key>Label</key><string>local.rex-prompt-split</string>
-  <!-- Lists this under Rex in System Settings > Login Items, not as a bare "sh". -->
+  <!-- Lists this under Rex in System Settings > Login Items. Only works when the
+       program is signed by the same team as Rex, so don't launch it through sh. -->
   <key>AssociatedBundleIdentifiers</key><string>com.superlogical.rex</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/bin/sh</string>
-    <string>-c</string>
-    <string>exec "$HOME/Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS/rex" do --all --autostart=false "$HOME/.config/rex/prompt-split.lua"</string>
+    <string>/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex</string>
+    <string>do</string>
+    <string>--all</string>
+    <string>--autostart=false</string>
+    <string>-e</string>
+    <string>dofile(os.getenv("HOME") .. "/.config/rex/prompt-split.lua")</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict>
