@@ -9,6 +9,18 @@
   },
   "model": "opus",
   "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^Bash$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "input=$(cat); case \"$input\" in *worktree*) printf '%s' \"$input\" | bun \"$HOME/.claude/hooks/worktree-guard.ts\" ;; esac",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
     "UserPromptExpansion": [
       {
         "matcher": "^zed$",

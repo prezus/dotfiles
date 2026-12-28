@@ -1,4 +1,4 @@
-// /worktrees: list, create, review, open and remove worktrees of a `.bare` repository.
+// /worktrees: list, create, review, open and remove worktrees of a repository.
 // Adapted from dmmulroy/.dotfiles (pi-worktrees). The git work is `git wt`
 // (home/.local/bin/git-wt), so Pi, the shell and the worktrees skill share one implementation.
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
@@ -136,7 +136,7 @@ export default function worktrees(pi: ExtensionAPI): void {
         const withBranch = action !== "Remove";
         if (!(await ctx.ui.confirm(`Remove ${dir}?`, withBranch ? `${w.path}\nand branch ${w.branch} if merged` : w.path))) continue;
         // git wt remove refuses a worktree with changes or untracked files; we never force.
-        const r = await run("git", ["wt", "remove", dir, ...(withBranch ? ["--branch"] : [])], root);
+        const r = await run("git", ["wt", "remove", w.path, ...(withBranch ? ["--branch"] : [])], root);
         ctx.ui.notify(r.ok ? `Removed ${dir}${r.err.includes("kept branch") ? ` (${r.err})` : ""}` : r.err, r.ok ? "info" : "error");
       }
     },

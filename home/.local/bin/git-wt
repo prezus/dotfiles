@@ -7,6 +7,9 @@
 #     main/       linked worktree
 #     <topic>/    linked worktree
 #
+# An ordinary clone works too: its worktrees go beside it, in ../worktrees/<repo>/<topic>/
+# (where pi-subagents puts its own).
+#
 # Bash 3.2 compatible (macOS /bin/bash).
 set -euo pipefail
 
@@ -24,11 +27,13 @@ Usage:
                                   deletes its branch if merged
   git wt convert [path]           Convert a normal clone to this layout in place, keeping
                                   untracked, ignored and unstaged files, stashes, hooks and config
-  git wt root                     Print the repository folder (the one holding .bare)
+  git wt root                     Print the repository folder (the one holding .bare or .git)
+  git wt trees                    Print the folder new worktrees go in
   git wt list                     git worktree list
   git wt help                     This text ("git wt --help" is taken by git for man pages)
 
-A worktree's folder is its branch name with "/" replaced by "-".
+A worktree's folder is its branch name with "/" replaced by "-". It is created in the
+repository folder for a .bare layout, and in ../worktrees/<repo>/ for an ordinary clone.
 EOF
 }
 
@@ -37,14 +42,21 @@ say() { echo "$prog: $*" >&2; }
 
 dir_for_branch() { printf '%s\n' "$1" | tr '/' '-'; }
 
-# The folder holding .bare, found from anywhere inside it.
+# The folder holding .bare (or an ordinary clone's .git), found from any of its worktrees.
 find_root() {
   local common
   common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) ||
     die "not inside a git repository"
-  [ "$(basename "$common")" = ".bare" ] ||
-    die "not a .bare layout ($common); run 'git wt convert' first"
-  dirname "$common"
+  case $(basename "$common") in
+    .bare | .git) dirname "$common" ;;
+    *) die "not a .bare layout or an ordinary clone ($common)" ;;
+  esac
+}
+
+# The folder a repository's worktrees go in, given its root.
+trees_dir() {
+  if [ -d "$1/.bare" ]; then printf '%s\n' "$1"
+  else printf '%s/worktrees/%s\n' "$(dirname "$1")" "$(basename "$1")"; fi
 }
 
 # Settings a bare clone lacks or that this layout relies on.
@@ -93,24 +105,26 @@ cmd_clone() {
   git -C "$root" worktree list
 }
 
+# add and review print only the new folder on stdout, for cd "$(git wt add …)".
 cmd_add() {
   [ $# -ge 1 ] && [ $# -le 2 ] || { usage >&2; exit 2; }
   local branch=$1 base=${2:-}
   git check-ref-format --branch "$branch" >/dev/null 2>&1 || die "invalid branch name: $branch"
   local root; root=$(find_root)
-  local dir; dir=$(dir_for_branch "$branch")
-  [ ! -e "$root/$dir" ] || die "$root/$dir already exists"
+  local dir; dir=$(trees_dir "$root")/$(dir_for_branch "$branch")
+  [ ! -e "$dir" ] || die "$dir already exists"
 
   local has_origin=false
   if git -C "$root" remote get-url origin >/dev/null 2>&1; then
     has_origin=true
-    git -C "$root" fetch --prune --quiet origin
+    git -C "$root" fetch --prune --quiet origin ||
+      say "could not fetch origin; continuing with what was fetched before"
   fi
 
   if git -C "$root" show-ref --verify --quiet "refs/heads/$branch"; then
-    git -C "$root" worktree add "$dir" "$branch"
+    git -C "$root" worktree add "$dir" "$branch" >&2
   elif $has_origin && git -C "$root" show-ref --verify --quiet "refs/remotes/origin/$branch"; then
-    git -C "$root" worktree add --track -b "$branch" "$dir" "origin/$branch"
+    git -C "$root" worktree add --track -b "$branch" "$dir" "origin/$branch" >&2
   else
     if [ -z "$base" ]; then
       base=$(default_branch "$root")
@@ -119,9 +133,9 @@ cmd_add() {
       fi
     fi
     git -C "$root" rev-parse --verify --quiet "$base^{commit}" >/dev/null || die "base is not a commit: $base"
-    git -C "$root" worktree add --no-track -b "$branch" "$dir" "$base"
+    git -C "$root" worktree add --no-track -b "$branch" "$dir" "$base" >&2
   fi
-  echo "$root/$dir"
+  echo "$dir"
 }
 
 cmd_review() {
@@ -130,10 +144,11 @@ cmd_review() {
   local root; root=$(find_root)
   local dir=${2:-$(dir_for_branch "$branch")}
   case $dir in */* | . | .. | "") die "dir must be one folder name: $dir" ;; esac
-  [ ! -e "$root/$dir" ] || die "$root/$dir already exists"
+  dir=$(trees_dir "$root")/$dir
+  [ ! -e "$dir" ] || die "$dir already exists"
   git -C "$root" fetch --quiet origin "+refs/heads/$branch:refs/remotes/origin/$branch"
-  git -C "$root" worktree add --detach "$dir" "origin/$branch"
-  echo "$root/$dir"
+  git -C "$root" worktree add --detach "$dir" "origin/$branch" >&2
+  echo "$dir"
 }
 
 cmd_remove() {
@@ -147,10 +162,11 @@ cmd_remove() {
   done
   [ -n "$dir" ] || { usage >&2; exit 2; }
   local root; root=$(find_root)
-  dir=${dir%/}; dir=$(basename "$dir")
-  [ -d "$root/$dir" ] || die "no worktree at $root/$dir"
+  # A full path also reaches worktrees that were made elsewhere.
+  case $dir in /*) ;; *) dir=$(trees_dir "$root")/$(basename "$dir") ;; esac
+  [ -d "$dir" ] || die "no worktree at $dir"
   local branch
-  branch=$(git -C "$root/$dir" symbolic-ref --quiet --short HEAD 2>/dev/null || true)
+  branch=$(git -C "$dir" symbolic-ref --quiet --short HEAD 2>/dev/null || true)
   # git refuses on modified or untracked files without --force; we never pass it.
   git -C "$root" worktree remove "$dir"
   if $del_branch && [ -n "$branch" ]; then
@@ -239,6 +255,7 @@ case $cmd in
   remove | rm) cmd_remove "$@" ;;
   convert) cmd_convert "$@" ;;
   root) find_root ;;
+  trees) root=$(find_root); trees_dir "$root" ;;
   list | ls) git worktree list "$@" ;;
   -h | --help | help) usage ;;
   "") usage >&2; exit 2 ;;

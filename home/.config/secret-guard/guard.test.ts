@@ -4,7 +4,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { REDACTED, commandLines, createLineMasker, excerpt, maskDeep, maskText, riskyBash } from "./guard.ts";
+import { REDACTED, commandLines, createLineMasker, excerpt, maskDeep, maskText, riskyBash, WORKTREE_ADD } from "./guard.ts";
 import { digest, loadKnown, tokensOf, type ValuesFile } from "./known.ts";
 import { envSecrets } from "./learn.ts";
 import { draw, firstScroll, press, type State } from "./window.ts";
@@ -244,6 +244,17 @@ describe("telling commands from text", () => {
 		"find . -name .env -exec cat {} +",
 		"cat device-private-key.pem",
 	])("still asks: %s", (cmd) => expect(verdict(cmd)).toBe("ask"));
+});
+
+describe("worktrees", () => {
+	test("git worktree add is refused however it is reached, git wt and text are not", () => {
+		for (const command of ["git worktree add /tmp/x main", 'cd a && git -C "$R" worktree add -q --detach "$D" origin/main', "git -c a.b=c worktree add ../x", "bash -c 'git worktree add /tmp/x'"]) {
+			expect(riskyBash(command, "/tmp")).toMatchObject({ action: "block", reason: WORKTREE_ADD });
+		}
+		for (const command of ["git wt add fix/login", "git worktree list", "git worktree remove x", "git commit -m 'git worktree add'", "rg 'git worktree add' docs"]) {
+			expect(riskyBash(command, "/tmp")).toBeUndefined();
+		}
+	});
 });
 
 describe("administrator commands", () => {

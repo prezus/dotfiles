@@ -164,6 +164,7 @@ home*/.claude/commands/*
 !home*/.claude/hooks/
 home*/.claude/hooks/*
 !home*/.claude/hooks/zed.sh
+!home*/.claude/hooks/worktree-guard.ts
 
 # ─── Zed config ─────────────────────────────────────────────────────
 #     stow FOLDS this directory (~/.config/zed is one symlink to the whole

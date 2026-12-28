@@ -349,6 +349,9 @@ const DANGEROUS_RM_TARGET = /^(?:\/|~\/?|\$HOME\/?|\/Users\/?|\/home\/?|\*|\.\.?
 export type Finding = { reason: string; start: number; end: number };
 /** reason joins every finding's, for the agent; a file verdict has no findings. */
 export type Verdict = { action: "block" | "ask"; reason: string; findings?: Finding[] };
+/** Not a secret, but lost work: agents put worktrees in temp folders, which get cleaned. */
+export const WORKTREE_ADD =
+	"creates a git worktree at a path of your choosing. Run `git wt add <branch> [base]` instead (or `git wt review <branch>` for a detached checkout of a remote branch): it picks the folder and prints it";
 const block = (reason: string): Verdict => ({ action: "block", reason });
 const ask = (reason: string): Verdict => ({ action: "ask", reason });
 
@@ -641,6 +644,10 @@ function segmentVerdict(segment: Segment, ctx: Context, opRunChild = false): Ver
 		return ask("recursively deletes a home, root, parent or .git directory");
 	}
 	if (cmd === "git") {
+		// Past git's own options: git -C <repo> worktree add.
+		let i = 0;
+		while (args[i]?.startsWith("-")) i += /^(?:-[Cc]|--git-dir|--work-tree)$/.test(args[i]!) ? 2 : 1;
+		if (args[i] === "worktree" && args[i + 1] === "add") return block(WORKTREE_ADD);
 		if (sub === "push" && (has(args, "--force", "-f") || args.some((w) => w.startsWith("+")))) return ask("force-pushes");
 		if (sub === "reset" && has(args, "--hard")) return ask("discards uncommitted work (reset --hard)");
 		if (sub === "clean" && (shortFlag(args, "f") || has(args, "--force"))) return ask("deletes untracked files (git clean)");

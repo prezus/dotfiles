@@ -12,8 +12,8 @@ function wtd -d "git wt review <branch> [dir]: detached checkout of origin/<bran
 end
 
 function wtcd -d "cd into a worktree of this repository"
-    set -l root (git wt root); or return
-    cd $root/$argv[1]
+    set -l trees (git wt trees); or return
+    cd $trees/$argv[1]
 end
 
 alias wtl='git wt list'
