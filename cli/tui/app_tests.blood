@@ -1,0 +1,222 @@
+namespace dotfiles
+
+priv fn an_app(view: Screenful) -> App {
+    App.new(Machine {
+        platform: .Darwin, distro: .Macos, home: "/h", root: "/r", skills_repo: "/s", skills_src: "/s/skills", omarchy_path: "",
+    }, view, false)
+}
+
+priv fn queues() -> Queues { Queues { jobs: [], status: [] } }
+
+priv fn named(name: str) -> Key { Key { name: name.clone() } }
+
+priv fn ctrl(name: str) -> Key { Key { name: name.clone(), ctrl: true } }
+
+test "Ctrl-C during a command interrupts it and stays" {
+    let a = an_app(.Home)
+    let q = queues()
+    for k in ["s", "t", "o", "w", "return"] { let _ = a.press(mut q, named(k)) }
+    assert a.window && a.busy
+    assert q.jobs.len() == 1
+    assert a.press(mut q, ctrl("c")) == .Redraw
+    assert q.keys.len() == 1 && q.keys[0] == [3]
+    assert a.press(mut q, named("q")) == .Redraw
+    assert a.window
+}
+
+test "success returns to the dashboard and a failure stays to be read" {
+    let a = an_app(.Home)
+    let q = queues()
+    for k in ["s", "s", "h", "return"] { let _ = a.press(mut q, named(k)) }
+    let _ = a.receive(mut q, .Done(1))
+    assert a.window && !a.busy
+    let _ = a.press(mut q, named("q"))
+    assert a.view == .Home && !a.window
+    for k in ["s", "s", "h", "return"] { let _ = a.press(mut q, named(k)) }
+    let _ = a.receive(mut q, .Done(0))
+    assert a.view == .Home && !a.window
+}
+
+test "escape clears a search before it quits" {
+    let a = an_app(.Home)
+    let q = queues()
+    let _ = a.press(mut q, named("x"))
+    assert a.press(mut q, named("escape")) == .Redraw
+    assert a.press(mut q, named("escape")) == .Quit
+}
+
+test "folding a section moves the cursor to what is still shown" {
+    let a = an_app(.Doctor)
+    let q = queues()
+    let _ = a.press(mut q, named("space"))
+    assert a.folded == ["Tooling"]
+    let _ = a.press(mut q, named("return"))
+    // the first check left is fish, which has no fix
+    assert a.status == "fish: nothing to fix"
+    let _ = a.press(mut q, named("j"))
+    let _ = a.press(mut q, named("return"))
+    // the fix shows its output, then the panel comes back where it was
+    assert a.busy && a.window && q.jobs.len() == 1
+    let _ = a.receive(mut q, .Fixed { id: "fisher", said: "done" })
+    assert a.view == .Doctor && !a.window && a.cursor == 1 && !a.busy
+    let _ = a.press(mut q, ctrl("o"))
+    assert a.window
+    let _ = a.press(mut q, named("q"))
+    assert a.view == .Doctor && a.cursor == 1
+}
+
+test "a short terminal still shows the chosen action" {
+    let a = an_app(.Menu)
+    a.open_menu("resolver")
+    a.detail = ["one", "two", "three", "four", "five", "six"]
+    a.cursor = 1
+    let t = tui.TestApp.new<Msg>(60, 13)
+    let _ = t.draw { mut v => a.draw(mut v) }
+    assert t.contains("❯ uninstall")
+}
+
+test "copy keys, and Ctrl-C is not one" {
+    assert is_copy(Key { name: "c", command: true })
+    assert is_copy(Key { name: "c", ctrl: true, shift: true })
+    assert !is_copy(ctrl("c"))
+}
+
+test "a drag selects the pane's text, and a click selects nothing" {
+    let a = an_app(.Home)
+    a.window = true
+    // the pane starts at row 2, column 2 of the window
+    a.term.feed_str("hello world\r\n")
+    assert !a.drag(terminal.MOUSE_PRESS, 0, 2, 2)
+    assert !a.drag(terminal.MOUSE_DRAG, 0, 6, 2)
+    assert a.drag(terminal.MOUSE_RELEASE, 0, 6, 2)
+    assert a.term.selected_text() == "hello"
+    let _ = a.drag(terminal.MOUSE_PRESS, 0, 3, 2)
+    assert !a.drag(terminal.MOUSE_RELEASE, 0, 3, 2)
+    assert a.term.selection().is_none()
+}
+
+/// Runs `argv` in a pane and returns its exit code and everything it printed.
+priv fn pane(argv: Vec<str>) -> (u8, str)
+    needs { Vars, std.sys.Clock, terminal.TermWakeSys, terminal.TermWakeCtlSys, pty.PtySys, std.os.Libc } { pane_with(argv, "") }
+
+/// The same. Any `keys` give the command the keyboard.
+priv fn pane_with(argv: Vec<str>, keys: str) -> (u8, str)
+    needs { Vars, std.sys.Clock, terminal.TermWakeSys, terminal.TermWakeCtlSys, pty.PtySys, std.os.Libc } {
+    let wake = terminal.WakeChannel.open()
+    let inbox = std.sync.Channel.new<Msg>(0)
+    let typed = std.sync.Channel.new<Vec<u8>>(4)
+    let _ = typed.try_send([3])
+    let size = std.sync.Atomic.new(pack_size(9, 41))
+    let code = run_in_pane(argv, "", keys != "", inbox, typed, size, wake.waker())
+    let out = ""
+    while inbox.try_recv() is .Ok(m) { if m is .Output(bytes) { out.push(std.text.from_utf8_lossy(bytes)) } }
+    std.sync.Channel.release(move inbox)
+    std.sync.Channel.release(move typed)
+    terminal.WakeChannel.close(move wake)
+    (code, out)
+}
+
+test "a pane child has a terminal of the pane's size, no input, and its own exit code" {
+    provide { std.sys.Host, UiHost, Vars.Live([("PATH", "/usr/bin:/bin"), ("NOTE", "kept")]) } {
+        let (code, out) = pane(["sh", "-c", "[ -t 1 ] && echo tty; stty size < /dev/tty; read x || echo eof; echo $$NOTE; exit 5"])
+        assert out == "tty\r\n9 41\r\neof\r\nkept\r\n"
+        assert code == 5
+    }
+}
+
+test "a question is answered in the window, and only a yes is a yes" {
+    let a = an_app(.Home)
+    let q = queues()
+    a.window = true
+    a.busy = true
+    let _ = a.receive(mut q, .Ask { question: "Uninstall these?", yes_by_default: false })
+    let _ = a.press(mut q, named("x"))
+    assert q.answer.is_none()
+    let _ = a.press(mut q, named("return"))
+    assert q.answer == .Some(false)
+    let _ = a.receive(mut q, .Ask { question: "Again?", yes_by_default: false })
+    let _ = a.press(mut q, named("y"))
+    assert q.answer == .Some(true)
+}
+
+test "the window lies over the dashboard and shows the command" {
+    let a = an_app(.Home)
+    let q = queues()
+    for k in ["s", "s", "h", "return"] { let _ = a.press(mut q, named(k)) }
+    a.frame = window_frame(24, 90)
+    a.term.resize(a.frame.h - 5, a.frame.w - 4)
+    a.term.feed_str("hello\r\n")
+    let t = tui.TestApp.new<Msg>(90, 24)
+    let _ = t.draw { mut v => a.draw(mut v) }
+    assert t.contains("hello") && t.contains("^c interrupt")
+    // the first rows still belong to the dashboard
+    assert t.row(1).contains("dotfiles 2.0.0")
+}
+
+test "keys are encoded the way the program asked for" {
+    let term = new_pane(5, 20)
+    let up = terminal.Event.Key { code: terminal.KEY_UP, mods: 0, kind: terminal.KEY_PRESS }
+    let .Some(k) = typed_key(up) else { fail std.NotFound {} }
+    assert term.encode_key(k, .Both).to_str()? == "\x1b[A"
+    term.feed_str("\x1b[?1h")
+    assert term.encode_key(k, .Both).to_str()? == "\x1bOA"
+    let .Some(c) = typed_key(terminal.Event.Key { code: 'c', mods: terminal.MOD_CTRL, kind: terminal.KEY_PRESS }) else { fail std.NotFound {} }
+    assert term.encode_key(c, .Both).to_str()? == "\x03"
+    let .Some(e) = typed_key(terminal.Event.Key { code: 233, mods: 0, kind: terminal.KEY_PRESS }) else { fail std.NotFound {} }
+    assert term.encode_key(e, .Both).to_str()? == "é"
+}
+
+test "a command that reads the keyboard is not cut off from it" {
+    provide { std.sys.Host, UiHost, Vars.Live([("PATH", "/usr/bin:/bin"), ("TERM", "xterm-ghostty")]) } {
+        let (code, out) = pane_with(["sh", "-c", "[ -t 0 ] && echo keyboard; echo $$TERM"], "x")
+        assert out == "keyboard\r\nxterm-256color\r\n"
+        assert code == 0
+    }
+}
+
+test "output left when the child ends is not lost" {
+    provide { std.sys.Host, UiHost, Vars.Live([("PATH", "/usr/bin:/bin")]) } {
+        let (_, out) = pane(["sh", "-c", "i=0; while [ $$i -lt 3000 ]; do echo line-$$i; i=$$((i+1)); done"])
+        assert out.ends_with("line-2999\r\n")
+    }
+}
+
+test "a folded section is open again the next time" {
+    let a = an_app(.Doctor)
+    let q = queues()
+    let _ = a.press(mut q, named("space"))
+    let _ = a.press(mut q, named("q"))
+    for k in ["d", "o", "c", "t", "return"] { let _ = a.press(mut q, named(k)) }
+    assert a.view == .Doctor && a.folded.len() == 0
+}
+
+test "an answer from an earlier status run is ignored" {
+    let a = an_app(.Doctor)
+    let q = queues()
+    a.refresh(mut q, "")
+    a.refresh(mut q, "")
+    let f = Finding { status: .Ok, message: "x" }
+    assert a.receive(mut q, .Checked { run: 1, index: 0, finding: f.clone() }) == .None
+    assert a.receive(mut q, .Checked { run: 2, index: 0, finding: f }) == .Redraw
+    assert a.exit_code() == 1
+}
+
+test "the update picker runs what was ticked, in running order" {
+    let a = an_app(.Home)
+    let q = queues()
+    a.open_update()
+    // untick the defaults, then tick stow before repos
+    for k in ["a", "a", "down", "down", "down", "space", "up", "up", "up", "space", "return"] { let _ = a.press(mut q, named(k)) }
+    let .Update(ids) = q.jobs[0].clone() else { fail std.NotFound {} }
+    assert ids == ["repos", "stow"]
+}
+
+test "reconcile applies the choices on screen" {
+    let a = an_app(.Reconcile)
+    let q = queues()
+    a.drift = [DriftRow { id: "x", group: "g", choices: ["keep", "remove", "ignore"], chosen: "keep" }]
+    let _ = a.press(mut q, named("right"))
+    let _ = a.press(mut q, named("return"))
+    let .Reconcile(rows) = q.jobs[0].clone() else { fail std.NotFound {} }
+    assert rows[0].chosen == "remove"
+}

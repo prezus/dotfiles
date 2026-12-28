@@ -1,0 +1,162 @@
+/// Every subcommand: the one source for help, `__commands` and so the fish completion.
+namespace dotfiles
+
+pub struct CommandSpec {
+    name: str,
+    /// Shown by `help` and, after a tab, by `__commands`.
+    description: str,
+    /// Longer form for `help`; empty uses the description.
+    help: str = "",
+    /// `None` is every platform.
+    only: Option<Platform> = .None,
+}
+
+pub fn all_commands() -> Vec<CommandSpec> {
+    [
+        CommandSpec {
+            name: "init",
+            description: "Full setup: packages/rust/bun/Plannotator/stow/mise/Pi/MCP/ssh/fish/skills",
+            help: "Full setup. macOS: brew → rust → packages → bun → Plannotator → stow → mise → Pi → MCP → ssh → fish → skills\nLinux: pacman/yay → rust → bun → Plannotator → stow → mise → Pi → MCP → ssh → fish → skills → omarchy includes",
+        },
+        CommandSpec {
+            name: "update",
+            description: "Update repos, packages, language tools, stow, Pi plugins, and skills",
+            help: "pull repos → brew + rust/cargo/go/bun/fisher → re-stow → Pi plugins → skills sync",
+        },
+        CommandSpec {
+            name: "doctor",
+            description: "Health check (packages, stow, fish, skills links, 1Password, signing)",
+        },
+        CommandSpec {
+            name: "brew",
+            description: "Install Homebrew + everything in packages/bundle",
+            help: "Install Homebrew, then `brew bundle` packages/bundle — init's brew steps alone.\nRun it from a shell to stay out of the dashboard entirely.",
+            only: .Some(.Darwin),
+        },
+        CommandSpec {
+            name: "pacman",
+            description: "Install pacman/yay + everything in packages/arch.txt",
+            help: "Install bootstrap packages + yay, then packages/arch.txt and aur.txt.",
+            only: .Some(.Linux),
+        },
+        CommandSpec {
+            name: "omarchy-includes",
+            description: "Add our managed include to Omarchy's ghostty/foot configs",
+            help: "Append a managed include line to the Omarchy-owned terminal configs.\nRe-run after `omarchy refresh config` reverts one.",
+            only: .Some(.Linux),
+        },
+        CommandSpec {
+            name: "reconcile",
+            description: "Resolve each difference between this machine and the package manifests",
+            help: "Walk every mismatch one at a time: keep it (declare it), remove it,\nor never track it. Uninstalls are batched behind a single confirm.",
+        },
+        CommandSpec {
+            name: "stow",
+            description: "Re-symlink home/ + the platform overlay into $$HOME",
+            help: "Re-symlink home/ + home-<platform>/ → $$HOME  (--adopt on an existing machine, --dry-run to preview)",
+        },
+        CommandSpec {
+            name: "ssh",
+            description: "Maintain ~/.ssh/config (1Password agent + legacy compat)",
+        },
+        CommandSpec {
+            name: "bun",
+            description: "Install JS globals from packages/bun-global.txt",
+        },
+        CommandSpec {
+            name: "lang-tools",
+            description: "Install crates + go tools from packages/{cargo,go}.txt",
+        },
+        CommandSpec {
+            name: "rust",
+            description: "Install rustup toolchains/targets from packages/rust.txt",
+            help: "Install rustup + toolchains/targets from packages/rust.txt (+ ESP)",
+        },
+        CommandSpec {
+            name: "plannotator",
+            description: "Install the Plannotator CLI",
+            help: "Install the Plannotator binary to ~/.local/bin (integrations are stowed)",
+        },
+        CommandSpec {
+            name: "unquarantine",
+            description: "install | uninstall | status for the opt-in quarantine cleaner",
+            help: "Opt-in macOS quarantine cleaner: install | uninstall | status (not part of init)",
+            only: .Some(.Darwin),
+        },
+        CommandSpec {
+            name: "resolver",
+            description: "install | uninstall | status for the homelab/tailnet DNS resolver files",
+            help: "Per-domain /etc/resolver files from config/resolver/ (homelab → CoreDNS, tailnet → MagicDNS)\nand Tailscale DNS off, so Twingate keeps the default resolver. Opt-in; needs sudo.",
+            only: .Some(.Darwin),
+        },
+        CommandSpec {
+            name: "fish",
+            description: "Make fish the default login shell + install fisher plugins",
+        },
+        CommandSpec {
+            name: "skills",
+            description: "install | status (links from prezus/skills)",
+        },
+        CommandSpec {
+            name: "pi",
+            description: "install | update | status | verify pinned Pi plugins",
+        },
+        CommandSpec {
+            name: "mcp",
+            description: "install | status remote MCP servers in Claude Code and Codex",
+            help: "Mirror the bare-URL servers in home/.pi/agent/mcp.json (Pi's, via stow) into\nClaude Code (user scope) and Codex. install | status; sign-in stays per client.",
+        },
+        CommandSpec {
+            name: "check-packages",
+            description: "Show which declared packages are missing",
+        },
+        CommandSpec {
+            name: "retry-failed",
+            description: "Reinstall packages that failed during init",
+        },
+        CommandSpec {
+            name: "keys",
+            description: "Keyboard visualizer: see what your keys send, record and diff machines",
+            help: "Serve a keyboard visualizer and open it.  --raw reads evdev below the\ncompositor (Linux), so chords Hyprland grabs are still visible.\nrecord <name> captures this machine; diff <a> <b> compares two.",
+        },
+        CommandSpec {
+            name: "edit",
+            description: "Open the dotfiles repo in $$EDITOR",
+        },
+        CommandSpec {
+            name: "help",
+            description: "Show this help",
+        },
+    ]
+}
+
+pub fn commands_for(p: Platform) -> Vec<CommandSpec> {
+    let out: Vec<CommandSpec> = []
+    for c in all_commands() {
+        let here = match c.only {
+            .Some(o) => o == p,
+            .None => true,
+        }
+        if here { out.push(c.clone()) }
+    }
+    out
+}
+
+pub fn help_text(l: Look, p: Platform) -> str {
+    let commands = commands_for(p)
+    let width: u64 = 0
+    for c in commands { width = std.num.max(width, c.name.len() + 2) }
+    let lines: Vec<str> = []
+    for c in commands {
+        let text = if c.help == "" { c.description.clone() } else { c.help.clone() }
+        let body = text.replace("\n", "\n${repeated(" ", width + 2)}")
+        lines.push("  ${l.sgr("1")}${c.name}${l.sgr("0")}${repeated(" ", width - c.name.len())}$body")
+    }
+    "${l.sgr("1")}dotfiles${l.sgr("0")} — dotfiles management\n\n${joined(lines, "\n")}\n\n  (--version for version)\n"
+}
+
+pub fn completion_text(p: Platform) -> str {
+    let out = ""
+    for c in commands_for(p) { out.push("${c.name}\t${c.description}\n") }
+    out
+}

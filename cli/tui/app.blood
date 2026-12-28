@@ -1,0 +1,905 @@
+/// The full-screen views: dashboard, doctor, menus and the live output pane. Only this folder knows about
+/// the terminal UI library.
+namespace dotfiles
+
+@derive(Copy, Eq)
+pub enum Screenful { Home, Doctor, Update, Menu, Reconcile }
+
+pub struct MenuAction { name: str, description: str }
+
+priv struct Slot { check: Check, finding: Option<Finding> }
+
+@derive(Copy)
+priv struct Counts { linked: u64, conflicts: u64, reclaim: u64 }
+
+@derive(Copy)
+priv struct StepNow { index: u64, total: u64 }
+
+pub struct App {
+    m: Machine,
+    view: Screenful,
+    /// One view on its own, for `dotfiles doctor` or a picker: leaving it leaves the program.
+    solo: bool,
+    commands: Vec<CommandSpec>,
+    query: str = "",
+    /// Cursor and first visible row of the list on screen.
+    cursor: u64 = 0,
+    top: u64 = 0,
+    status: str = "",
+    busy: bool = false,
+
+    run: u64 = 0,
+    slots: Vec<Slot> = [],
+    stow: Option<Counts> = .None,
+    folded: Vec<str> = [],
+
+    menu: str = "",
+    detail: Vec<str> = [],
+    picked: Vec<str> = [],
+    drift: Vec<DriftRow> = [],
+
+    term: vt.Terminal,
+    has_output: bool = false,
+    label: str = "",
+    started: u64 = 0,
+    step: Option<StepNow> = .None,
+    step_title: str = "",
+    /// The command window is open, over the view it was started from.
+    window: bool = false,
+    title: str = "",
+    /// Where the window is, set for every frame.
+    frame: Frame = Frame {},
+    /// The running command reads the keyboard, so keys go to it.
+    typing: bool = false,
+    /// A yes/no question waiting in the window, and its default.
+    question: str = "",
+    yes_by_default: bool = false,
+    dragging: bool = false,
+    accepted: bool = false,
+}
+
+/// The window's outer edge, in cells.
+@derive(Copy)
+pub struct Frame { x: u64 = 0, y: u64 = 0, w: u64 = 80, h: u64 = 24 }
+
+/// Over the dashboard with a margin, or the whole screen when there is no room for one.
+pub fn window_frame(rows: u64, cols: u64) -> Frame {
+    if rows < 18 || cols < 70 { return Frame { x: 0, y: 0, w: cols, h: rows } }
+    Frame { x: 4, y: 2, w: cols - 8, h: rows - 4 }
+}
+
+const PANE_SCROLLBACK: u64 = 500
+
+pub fn App.new(m: Machine, view: Screenful, solo: bool) -> App {
+    let commands = commands_for(m.platform).filter { c => c.name != "help" }
+    commands.push(CommandSpec { name: "quit", description: "Leave the dashboard" })
+    App {
+        m: m.clone(), view, solo, commands,
+        slots: doctor_checks(m).map { c => Slot { check: c.clone(), finding: .None } },
+        term: new_pane(24, 80),
+    }
+}
+
+priv fn new_pane(rows: u64, cols: u64) -> vt.Terminal {
+    vt.Terminal.with_config(vt.Config { size: vt.GridSize.new(rows, cols), scrollback: .Lines(PANE_SCROLLBACK) })
+}
+
+pub fn menu_actions(name: str) -> Vec<MenuAction> {
+    if name == "resolver" {
+        return [
+            MenuAction { name: "install", description: "Homelab domains → CoreDNS, tailnet → MagicDNS; Tailscale DNS off" },
+            MenuAction { name: "uninstall", description: "Remove the managed files; Tailscale DNS on again" },
+        ]
+    }
+    [
+        MenuAction { name: "status", description: "Inspect config, read access, and quarantined files" },
+        MenuAction { name: "install", description: "Enable automatic quarantine removal" },
+        MenuAction { name: "uninstall", description: "Disable the agent; preserve config and logs" },
+    ]
+}
+
+/// Work the screen asks for. The queues never fill, so sending cannot block the screen.
+pub struct Queues {
+    jobs: Vec<Job>,
+    status: Vec<StatusRequest>,
+    /// Bytes for the running command's terminal.
+    keys: Vec<Vec<u8>> = [],
+    /// The answer to the question in the window.
+    answer: Option<bool> = .None,
+}
+
+// ─── state ──────────────────────────────────────────────────────────
+
+pub fn App.refresh(mut a: App, mut q: Queues, after: str) {
+    a.run += 1
+    for i in 0..a.slots.len() { a.slots[i].finding = .None }
+    a.stow = .None
+    a.status = if after == "" { "gathering status…" } else { after.clone() }
+    q.status.push(StatusRequest { run: a.run, only: .None })
+}
+
+pub fn App.open(mut a: App, view: Screenful) {
+    a.view = view
+    a.cursor = 0
+    a.top = 0
+}
+
+priv fn go_home(mut a: App, mut q: Queues, status: str) {
+    a.open(.Home)
+    a.query = ""
+    a.refresh(mut q, status)
+}
+
+pub fn App.open_menu(mut a: App, name: str) {
+    a.open(.Menu)
+    a.menu = name.clone()
+    a.detail = if name == "resolver" { ["reading status…"] } else { [] }
+}
+
+pub fn App.open_update(mut a: App) {
+    a.open(.Update)
+    a.picked = []
+    for t in update_tasks(a.m) { if t.by_default { a.picked.push(t.id.clone()) } }
+}
+
+/// Opens the window over whatever is on screen and starts the job in it.
+priv fn start_job(mut a: App, mut q: Queues, label: str, move job: Job) {
+    let size = a.term.size()
+    a.term = new_pane(size.rows, size.cols)
+    a.window = true
+    a.busy = true
+    a.has_output = true
+    a.label = label.clone()
+    a.title = label.clone()
+    a.started = std.perf.now_ns()
+    a.step = .None
+    q.jobs.push(move job)
+}
+
+priv fn run_named(mut a: App, mut q: Queues, name: str) {
+    match name {
+        "doctor" => {
+            a.folded = []
+            a.open(.Doctor)
+            a.refresh(mut q, "running checks…")
+        },
+        "update" => a.open_update(),
+        "unquarantine" | "resolver" => {
+            a.open_menu(name)
+            if name == "resolver" { q.jobs.push(.ResolverStatus) }
+        },
+        "reconcile" => {
+            a.busy = true
+            a.status = "reading installed packages…"
+            q.jobs.push(.Drift)
+        },
+        _ => start_job(mut a, mut q, name, .Command(name.clone())),
+    }
+}
+
+/// A message from a worker.
+pub fn App.receive(mut a: App, mut q: Queues, move msg: Msg) -> tui.Action {
+    match msg {
+        .Output(bytes) => a.term.feed(bytes),
+        .Log { level, text } => a.term.feed_str(pane_line(level, text)),
+        .Step { index, total, title } => {
+            a.step = .Some(StepNow { index, total })
+            a.step_title = title.clone()
+        },
+        .Stowed { linked, conflicts, reclaim } => { a.stow = .Some(Counts { linked, conflicts, reclaim }) },
+        .Checked { run, index, finding } => {
+            if run != a.run { return .None }
+            a.slots[index].finding = .Some(finding.clone())
+            if a.slots.any({ s => s.finding.is_none() }) { return .Redraw }
+            if a.status == "gathering status…" { a.status = "" }
+            if a.status == "running checks…" { a.status = "${a.slots.len()} checks" }
+        },
+        .MenuDetail(lines) => { a.detail = lines.clone() },
+        .Drift(rows) => {
+            a.busy = false
+            if rows is .Some(list) {
+                if list.len() == 0 {
+                    a.status = "no drift — machine matches packages/bundle"
+                } else {
+                    a.drift = list.clone()
+                    a.open(.Reconcile)
+                }
+            } else {
+                a.status = "reconcile: could not read brew state"
+            }
+        },
+        .Fixed { id, said } => {
+            a.busy = false
+            a.window = false
+            a.status = "$said · ^o output"
+            if a.slots.find_index({ s => s.check.id == id }) is .Some(i) { q.status.push(StatusRequest { run: a.run, only: .Some(i) }) }
+        },
+        .Done(code) => {
+            a.busy = false
+            a.title = "${a.label} exited $code"
+            // A failure stays on screen to be read. Success goes back to where the command was picked.
+            if code == 0 {
+                let done = "✓ ${a.label} done · ^o output"
+                a.window = false
+                if a.view == .Home {
+                    a.refresh(mut q, done)
+                } else {
+                    if a.menu == "resolver" { q.jobs.push(.ResolverStatus) }
+                    a.status = done
+                }
+            }
+        },
+        .Typing(on) => {
+            a.typing = on
+            // what it asks is at the bottom
+            if on { a.term.scroll(.Bottom) }
+        },
+        .Ask { question, yes_by_default } => {
+            a.question = question.clone()
+            a.yes_by_default = yes_by_default
+        },
+    }
+    .Redraw
+}
+
+priv fn pane_line(level: Level, text: str) -> str {
+    let (color, glyph) = match level {
+        .Header => ("138;173;244", "▸ "),
+        .Ok => ("166;218;149", "✓ "),
+        .Warn => ("238;212;159", "⚠ "),
+        .Error => ("237;135;150", "✗ "),
+        .Info => ("139;213;202", "ℹ "),
+        .Raw => ("165;173;203", ""),
+    }
+    "\x1b[38;2;${color}m$glyph${text.replace("\n", "\r\n")}\x1b[0m\r\n"
+}
+
+pub fn App.press(mut a: App, mut q: Queues, k: Key) -> tui.Action {
+    if a.window { return press_window(mut a, mut q, k) }
+    if a.busy { return .Redraw }
+    if k.ctrl && k.name == "o" {
+        a.window = a.has_output
+        return .Redraw
+    }
+    match a.view {
+        .Home => press_home(mut a, mut q, k),
+        .Doctor => press_doctor(mut a, mut q, k),
+        .Update => press_update(mut a, mut q, k),
+        .Menu => press_menu(mut a, mut q, k),
+        .Reconcile => press_reconcile(mut a, mut q, k),
+    }
+}
+
+/// Leaves a view without choosing anything.
+priv fn cancel(mut a: App, mut q: Queues, status: str) -> tui.Action {
+    if a.solo { return .Quit }
+    go_home(mut a, mut q, status)
+    .Redraw
+}
+
+priv fn press_home(mut a: App, mut q: Queues, k: Key) -> tui.Action {
+    if k.ctrl && k.name == "c" { return .Quit }
+    let names = fuzzy_filter(a.query, a.commands.map { c => c.name.clone() })
+    a.cursor = move_cursor(a.cursor, k, names.len(), false)
+    if k.name == "escape" {
+        // clears a search first, so it never quits out from under one
+        if a.query == "" { return .Quit }
+        a.query = ""
+        a.cursor = 0
+    } else if k.ctrl && k.name == "r" {
+        a.refresh(mut q, "")
+    } else if k.name == "return" && names.len() > 0 {
+        let name = names[a.cursor].clone()
+        if name == "quit" { return .Quit }
+        a.query = ""
+        a.cursor = 0
+        run_named(mut a, mut q, name)
+    } else if k.name == "backspace" {
+        a.query = first_chars(a.query, a.query.len().saturating_sub(1))
+        a.cursor = 0
+    } else if is_typed(k) {
+        a.query.push(k.name)
+        a.cursor = 0
+    }
+    .Redraw
+}
+
+/// Indexes of the checks on screen, folded sections left out.
+priv fn shown_checks(a: App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for section in SECTIONS {
+        if a.folded.contains(section) { continue }
+        for i in 0..a.slots.len() { if a.slots[i].check.section == section && applies(a.slots[i]) { out.push(i) } }
+    }
+    out
+}
+
+/// A finished check with no message does not apply to this machine.
+priv fn applies(s: Slot) -> bool { if s.finding is .Some(f) { f.message != "" } else { true } }
+
+priv fn press_doctor(mut a: App, mut q: Queues, k: Key) -> tui.Action {
+    if is_quit(k) { return cancel(mut a, mut q, "") }
+    let shown = shown_checks(a)
+    a.cursor = move_cursor(a.cursor, k, shown.len(), true)
+    if k.name == "r" {
+        a.refresh(mut q, "running checks…")
+        return .Redraw
+    }
+    if shown.len() == 0 {
+        // everything is folded; space opens it all again
+        if k.name == "space" { a.folded = [] }
+        return .Redraw
+    }
+    let check = a.slots[shown[a.cursor]].check.clone()
+    if k.name == "space" {
+        a.folded.push(check.section.clone())
+    } else if k.name == "return" {
+        if fix_label(a.m, check.id) is .Some(label) {
+            start_job(mut a, mut q, label, .Fix(check.id.clone()))
+        } else {
+            a.status = "${check.label}: nothing to fix"
+        }
+    }
+    .Redraw
+}
+
+priv fn press_update(mut a: App, mut q: Queues, k: Key) -> tui.Action {
+    if is_quit(k) { return cancel(mut a, mut q, "update cancelled") }
+    let ids = update_tasks(a.m).map { t => t.id.clone() }
+    a.cursor = move_cursor(a.cursor, k, ids.len(), true)
+    if k.name == "a" {
+        a.picked = if a.picked.len() == ids.len() { [] } else { ids }
+    } else if k.name == "space" {
+        let id = ids[a.cursor].clone()
+        if a.picked.contains(id) { a.picked = a.picked.filter { p => p != id } } else { a.picked.push(id) }
+    } else if k.name == "return" {
+        // in the order they run, not the order they were ticked
+        let chosen = ids.filter { i => a.picked.contains(i) }
+        a.picked = chosen.clone()
+        a.accepted = true
+        if a.solo { return .Quit }
+        if chosen.len() == 0 { return cancel(mut a, mut q, "nothing selected") }
+        a.open(.Home)
+        start_job(mut a, mut q, "update", .Update(chosen))
+    }
+    .Redraw
+}
+
+priv fn press_menu(mut a: App, mut q: Queues, k: Key) -> tui.Action {
+    if is_quit(k) { return cancel(mut a, mut q, "${a.menu} cancelled") }
+    let names = menu_actions(a.menu).map { x => x.name.clone() }
+    let before = a.cursor
+    a.cursor = move_cursor(a.cursor, k, names.len(), true)
+    if k.name == "return" {
+        a.picked = [names[a.cursor].clone()]
+        a.accepted = true
+        if a.solo { return .Quit }
+        let action = names[a.cursor].clone()
+        let name = a.menu.clone()
+        start_job(mut a, mut q, "$name $action", .OptIn { name, action })
+    } else if a.cursor == before && is_typed(k) && k.name != "j" && k.name != "k" {
+        a.cursor = jump_to(names, a.cursor, k.name)
+    }
+    .Redraw
+}
+
+priv fn press_reconcile(mut a: App, mut q: Queues, k: Key) -> tui.Action {
+    if is_quit(k) { return cancel(mut a, mut q, "reconcile cancelled") }
+    a.cursor = move_cursor(a.cursor, k, a.drift.len(), true)
+    if k.name == "return" {
+        a.accepted = true
+        if a.solo { return .Quit }
+        let rows = a.drift.clone()
+        a.open(.Home)
+        start_job(mut a, mut q, "reconcile", .Reconcile(rows))
+        return .Redraw
+    }
+    let next = cycle_choice(a.drift[a.cursor].choices, a.drift[a.cursor].chosen, k)
+    a.drift[a.cursor].chosen = next
+    .Redraw
+}
+
+priv fn press_window(mut a: App, mut q: Queues, k: Key) -> tui.Action {
+    if a.question != "" {
+        let answer: Option<bool> = if k.name == "y" { .Some(true) }
+            else if k.name == "n" || k.name == "escape" || (k.ctrl && k.name == "c") { .Some(false) }
+            else if k.name == "return" { .Some(a.yes_by_default) }
+            else { .None }
+        if answer is .Some(yes) {
+            a.term.feed_str(pane_line(.Raw, "${a.question} ${if yes { "yes" } else { "no" }}"))
+            a.question = ""
+            q.answer = .Some(yes)
+        }
+        return .Redraw
+    }
+    if !a.busy && (is_quit(k) || k.name == "return") {
+        a.window = false
+        // it may have changed what the dashboard reports
+        if a.view == .Home { a.refresh(mut q, "") }
+        return .Redraw
+    }
+    // Only the child stops. The command around it carries on, because it may have files to put back.
+    if k.ctrl && k.name == "c" {
+        q.keys.push([3])
+        a.title = "${a.label} — interrupting…"
+        return .Redraw
+    }
+    let now = a.term.viewport_offset()
+    let next = scroll_to(now, k, a.term.scrollback_len(), a.term.rows())
+    if next != now { a.term.scroll(.Delta(next.to_i64() - now.to_i64())) }
+    .Redraw
+}
+
+/// Drags select text in the pane. True when a finished selection should be copied.
+pub fn App.drag(mut a: App, kind: u8, button: u8, col: u64, row: u64) -> bool {
+    if !a.window || button != 0 { return false }
+    // below the border and the title, right of the border and the padding
+    let pane_row = a.frame.y + 2
+    let pane_col = a.frame.x + 2
+    let r = std.num.min(row.saturating_sub(pane_row), a.term.rows() - 1)
+    let c = std.num.min(col.saturating_sub(pane_col), a.term.cols() - 1)
+    let first = a.term.total_rows().saturating_sub(a.term.rows() + a.term.viewport_offset())
+    let at = vt.AbsPoint.new(first + r, c)
+    if kind == terminal.MOUSE_PRESS {
+        a.term.clear_selection()
+        a.dragging = row >= pane_row && row < pane_row + a.term.rows()
+        if a.dragging { a.term.set_selection(vt.Selection { anchor: at, focus: at, kind: .Char }) }
+    } else if a.dragging && (kind == terminal.MOUSE_DRAG || kind == terminal.MOUSE_RELEASE) {
+        if a.term.selection() is .Some(s) { a.term.set_selection(vt.Selection { anchor: s.anchor, focus: at, kind: .Char }) }
+        if kind == terminal.MOUSE_RELEASE {
+            a.dragging = false
+            if a.term.selection() is .Some(s) && s.anchor == s.focus {
+                a.term.clear_selection()
+                return false
+            }
+            return true
+        }
+    }
+    false
+}
+
+/// What `dotfiles doctor` exits with: 1 while a critical check failed or has not answered.
+pub fn App.exit_code(a: App) -> u8 {
+    for s in a.slots {
+        if !s.check.critical { continue }
+        if s.finding is .Some(f) && f.status != .Fail { continue }
+        return 1
+    }
+    0
+}
+
+// ─── drawing ────────────────────────────────────────────────────────
+
+// Catppuccin Macchiato, which the terminal, the prompt and fish use too.
+const C_BASE: u32 = 0x24273a
+const C_HINT: u32 = 0x6e738d
+const C_DIM: u32 = 0x5b6078
+const C_GRAY: u32 = 0x8087a2
+const C_FG: u32 = 0xcad3f5
+const C_MUTED: u32 = 0xa5adcb
+const C_RED: u32 = 0xed8796
+const C_GREEN: u32 = 0xa6da95
+const C_YELLOW: u32 = 0xeed49f
+const C_BLUE: u32 = 0x8aadf4
+const C_AQUA: u32 = 0x8bd5ca
+const C_ORANGE: u32 = 0xf5a97f
+
+priv fn put_text(mut v: tui.View<Msg>, s: str, color: u32) { v.text(s, .{ foreground: tui.Color.hex(color) }) }
+
+priv fn put_bold(mut v: tui.View<Msg>, s: str, color: u32) { v.text(s, .{ foreground: tui.Color.hex(color), bold: true }) }
+
+/// Takes the rest of the row and wraps in it.
+priv fn put_wrapped(mut v: tui.View<Msg>, s: str, color: u32) {
+    v.text(s, .{ foreground: tui.Color.hex(color), width: .Fill, wrap: true })
+}
+
+priv fn put_cursor(mut v: tui.View<Msg>, active: bool) { put_text(mut v, if active { " ❯ " } else { "   " }, C_ORANGE) }
+
+priv fn put_title(mut v: tui.View<Msg>, left: str, right: str, color: u32) {
+    v.row(tui.Box { width: .Fill, justify: .SpaceBetween }) { mut v =>
+        put_bold(mut v, left, C_BLUE)
+        put_text(mut v, right, color)
+    }
+}
+
+/// The rule, the hidden-row counts, a status line and the key hints, at the bottom of every view.
+priv fn put_footer(mut v: tui.View<Msg>, above: u64, below: u64, status: str, color: u32, hint: str) {
+    v.spacer(.Hug, .Fill)
+    put_text(mut v, repeated("─", v.width().to_u64().saturating_sub(4)), C_DIM)
+    if above + below > 0 { put_text(mut v, hidden_text(above, below), C_DIM) }
+    if status != "" { put_wrapped(mut v, status, color) }
+    put_wrapped(mut v, hint, C_HINT)
+}
+
+pub fn App.draw(mut a: App, mut v: tui.View<Msg>) {
+    let rows = v.height().to_u64()
+    let cols = v.width().to_u64()
+    v.col(tui.Box { width: .Fill, height: .Fill, padding: .all(1), clip: true }) { mut v =>
+        match a.view {
+            .Home => draw_home(mut a, mut v, rows, cols),
+            .Doctor => draw_doctor(mut a, mut v, rows, cols),
+            .Update => draw_update(mut a, mut v, rows),
+            .Menu => draw_menu(mut a, mut v, rows, cols),
+            .Reconcile => draw_reconcile(mut a, mut v, rows),
+        }
+    }
+    if a.window { draw_window(a, mut v) }
+}
+
+priv fn draw_home(mut a: App, mut v: tui.View<Msg>, rows: u64, cols: u64) {
+    let ready = !a.slots.any({ s => s.finding.is_none() })
+    let warnings: u64 = 0
+    let critical: u64 = 0
+    let count: u64 = 0
+    for s in a.slots {
+        let .Some(f) = s.finding else { continue }
+        if f.message != "" { count += 1 }
+        if f.status == .Warn { warnings += 1 }
+        if f.status == .Fail && s.check.critical { critical += 1 }
+    }
+    let headline = if !ready { "checking…" } else if critical > 0 { "$critical critical" } else if warnings > 0 { "$warnings to review" } else { "all clear" }
+    put_title(mut v, "dotfiles $VERSION", headline, if critical > 0 { C_RED } else if warnings > 0 { C_YELLOW } else { C_GREEN })
+    put_text(mut v, " ", C_DIM)
+    let stat = a.stow
+    put_stat(mut v, "health", if ready { "$count checks · $warnings warning(s)" } else { "…" }, if warnings > 0 { C_YELLOW } else { C_GREEN })
+    if stat is .Some(s) {
+        put_stat(mut v, "stow", "${s.linked} linked · ${s.conflicts} conflict(s)", if s.conflicts > 0 { C_RED } else { C_GREEN })
+        put_stat(mut v, "reclaim", "${s.reclaim} to take over", if s.reclaim > 0 { C_YELLOW } else { C_DIM })
+    } else {
+        put_stat(mut v, "stow", "…", C_GREEN)
+        put_stat(mut v, "reclaim", "…", C_DIM)
+    }
+    put_text(mut v, " ", C_DIM)
+    v.row(tui.Box {}) { mut v =>
+        put_bold(mut v, "commands", C_FG)
+        if a.query != "" { put_text(mut v, "  / ${a.query}", C_ORANGE) }
+    }
+
+    let names = fuzzy_filter(a.query, a.commands.map { c => c.name.clone() })
+    if names.len() == 0 { put_text(mut v, "   no match", C_DIM) }
+    let w = window_for(a.top, names.len(), a.cursor, std.num.max(rows.saturating_sub(13), 3))
+    a.top = w.start
+    for i in w.start..w.end {
+        let c = a.commands.find_index({ c => c.name == names[i] }) ?? 0
+        let active = i == a.cursor
+        v.row(tui.Box { width: .Fill }) { mut v =>
+            put_cursor(mut v, active)
+            put_text(mut v, pad_end(names[i], 18), if active { C_FG } else { C_MUTED })
+            put_text(mut v, clipped(a.commands[c].description, cols.saturating_sub(24)), C_DIM)
+        }
+    }
+    put_footer(mut v, w.start, names.len() - w.end, a.status, if a.busy { C_ORANGE } else { C_GRAY },
+        "type to search · ↑↓ nav · ⏎ run · esc clear/quit · ^r refresh · ^o last output")
+}
+
+priv fn clipped(s: str, width: u64) -> str {
+    if char_count(s) <= width { s.clone() } else { "${first_chars(s, width.saturating_sub(1))}…" }
+}
+
+priv fn put_stat(mut v: tui.View<Msg>, label: str, value: str, color: u32) {
+    v.row(tui.Box {}) { mut v =>
+        put_text(mut v, "  ${pad_end(label, 12)}", C_MUTED)
+        put_text(mut v, value, color)
+    }
+}
+
+priv struct DoctorItem {
+    /// `None` is a section heading.
+    slot: Option<u64>,
+    section: str,
+    height: u64,
+}
+
+const DOCTOR_HINT: str = "↑↓ nav · ⏎ fix · space fold · r re-run · q quit"
+
+priv fn draw_doctor(mut a: App, mut v: tui.View<Msg>, rows: u64, cols: u64) {
+    let pending: u64 = 0
+    let warnings: u64 = 0
+    let failures: u64 = 0
+    for s in a.slots {
+        let .Some(f) = s.finding else {
+            pending += 1
+            continue
+        }
+        if f.status == .Warn { warnings += 1 }
+        if f.status == .Fail { failures += 1 }
+    }
+    let headline = if pending > 0 { "$pending running" }
+        else if failures > 0 { "$failures failed · $warnings warnings" }
+        else if warnings > 0 { "$warnings warnings" }
+        else { "all clear" }
+    put_title(mut v, "dotfiles doctor", headline, if failures > 0 { C_RED } else if warnings > 0 { C_YELLOW } else { C_GREEN })
+
+    let width = std.num.max(cols.saturating_sub(4), 20)
+    let shown = shown_checks(a)
+    a.cursor = std.num.min(a.cursor, shown.len().saturating_sub(1))
+    let selected: Option<u64> = if shown.len() > 0 { .Some(shown[a.cursor]) } else { .None }
+    let items: Vec<DoctorItem> = []
+    let focus: u64 = 0
+    for section in SECTIONS {
+        let mine: Vec<u64> = []
+        for i in 0..a.slots.len() { if a.slots[i].check.section == section && applies(a.slots[i]) { mine.push(i) } }
+        if mine.len() == 0 { continue }
+        items.push(DoctorItem { slot: .None, section: section.clone(), height: 2 })
+        if a.folded.contains(section) { continue }
+        for i in mine {
+            if selected == .Some(i) { focus = items.len() }
+            items.push(DoctorItem { slot: .Some(i), section: section.clone(), height: check_height(a, i, width) })
+        }
+    }
+    let viewport = std.num.max(rows.saturating_sub(5 + wrapped_rows(a.status, cols - 2, 0) + wrapped_rows(DOCTOR_HINT, cols - 2, 0)), 1)
+    let w = fit_window(items.map { i => i.height }, focus, viewport, a.top)
+    a.top = w.start
+    let above: u64 = 0
+    let below: u64 = 0
+    for i in 0..items.len() {
+        if items[i].slot.is_none() { continue }
+        if i < w.start { above += 1 }
+        if i >= w.end { below += 1 }
+    }
+    // A fixed height that clips, so one very tall check cannot push the footer off the screen.
+    v.col(tui.Box { width: .Fill, height: .Fixed(viewport.to_u16()), clip: true }) { mut v =>
+        for i in w.start..w.end {
+            if items[i].slot is .Some(slot) {
+                draw_check(a, mut v, slot, selected == .Some(slot))
+            } else {
+                draw_section(a, mut v, items[i].section)
+            }
+        }
+    }
+    put_footer(mut v, above, below, a.status, if a.busy { C_ORANGE } else { C_GRAY }, DOCTOR_HINT)
+}
+
+priv fn draw_section(a: App, mut v: tui.View<Msg>, section: str) {
+    let folded = a.folded.contains(section)
+    let issues: u64 = 0
+    for s in a.slots { if s.check.section == section && s.finding is .Some(f) && (f.status == .Warn || f.status == .Fail) { issues += 1 } }
+    put_text(mut v, " ", C_DIM)
+    v.row(tui.Box {}) { mut v =>
+        put_bold(mut v, "${if folded { "▸" } else { "▾" }} $section", C_FG)
+        if folded && issues > 0 { put_text(mut v, "  $issues to review", C_YELLOW) }
+    }
+}
+
+const FIX_HINT: str = "  [fix ⏎]"
+
+priv fn can_fix(a: App, i: u64) -> bool {
+    let bad = if a.slots[i].finding is .Some(f) { f.status != .Ok } else { false }
+    bad && fix_label(a.m, a.slots[i].check.id).is_some()
+}
+
+priv fn check_height(a: App, i: u64, width: u64) -> u64 {
+    let .Some(f) = a.slots[i].finding else { return 1 }
+    let h = wrapped_rows(f.message, width - 5 - (if can_fix(a, i) { FIX_HINT.len() } else { 0 }), 0)
+    for x in f.extra { h += wrapped_rows(x.text.trim(), width - 5, 0) }
+    h
+}
+
+priv fn draw_check(a: App, mut v: tui.View<Msg>, i: u64, active: bool) {
+    let .Some(f) = a.slots[i].finding else {
+        v.row(tui.Box { width: .Fill }) { mut v =>
+            put_cursor(mut v, active)
+            put_text(mut v, "○ ${a.slots[i].check.label}", C_DIM)
+        }
+        return
+    }
+    let (glyph, color) = match f.status {
+        .Ok => ("✓ ", C_GREEN),
+        .Warn => ("⚠ ", C_YELLOW),
+        .Fail => ("✗ ", C_RED),
+        .Info => ("ℹ ", C_AQUA),
+    }
+    v.row(tui.Box { width: .Fill }) { mut v =>
+        put_cursor(mut v, active)
+        put_text(mut v, glyph, color)
+        put_wrapped(mut v, f.message, if active { C_FG } else { C_MUTED })
+        if can_fix(a, i) { put_text(mut v, FIX_HINT, C_YELLOW) }
+    }
+    for x in f.extra {
+        v.row(tui.Box { width: .Fill }) { mut v =>
+            put_text(mut v, "     ", C_DIM)
+            put_wrapped(mut v, x.text.trim(), if x.level == .Warn { C_YELLOW } else { C_DIM })
+        }
+    }
+}
+
+priv fn draw_update(mut a: App, mut v: tui.View<Msg>, rows: u64) {
+    put_bold(mut v, "dotfiles update", C_BLUE)
+    put_text(mut v, "choose what to update", C_GRAY)
+    put_text(mut v, " ", C_DIM)
+    let tasks = update_tasks(a.m)
+    let w = window_for(a.top, tasks.len(), a.cursor, std.num.max(rows.saturating_sub(9), 1))
+    a.top = w.start
+    for i in w.start..w.end {
+        let active = i == a.cursor
+        let on = a.picked.contains(tasks[i].id)
+        v.row(tui.Box { width: .Fill }) { mut v =>
+            put_cursor(mut v, active)
+            put_text(mut v, if on { "[✓] " } else { "[ ] " }, if on { C_GREEN } else { C_DIM })
+            put_text(mut v, pad_end(tasks[i].title, 16), if active { C_FG } else { C_MUTED })
+            put_text(mut v, tasks[i].description, C_DIM)
+        }
+    }
+    put_footer(mut v, w.start, tasks.len() - w.end, "${a.picked.len()} of ${tasks.len()} selected", C_GRAY,
+        "↑↓ move · space toggle · a all/none · ⏎ run · q cancel")
+}
+
+priv fn draw_menu(mut a: App, mut v: tui.View<Msg>, rows: u64, cols: u64) {
+    put_bold(mut v, "dotfiles ${a.menu}", C_BLUE)
+    let warning_text = if a.menu == "resolver" {
+        "Opt-in: writes /etc/resolver (sudo) and turns Tailscale DNS off so Twingate keeps the default resolver."
+    } else {
+        "Opt-in: removing quarantine bypasses a macOS download safety check."
+    }
+    put_wrapped(mut v, warning_text, C_YELLOW)
+    put_text(mut v, " ", C_DIM)
+    let actions = menu_actions(a.menu)
+    // the actions come first when there is little room, then as much of the status as fits
+    let room = rows.saturating_sub(8 + wrapped_rows(warning_text, cols.saturating_sub(2), 0))
+    let lines = std.num.min(a.detail.len(), room.saturating_sub(actions.len() + 1))
+    for i in 0..lines { put_text(mut v, a.detail[i], C_FG) }
+    if lines > 0 { put_text(mut v, " ", C_DIM) }
+    let w = window_for(a.top, actions.len(), a.cursor, std.num.max(room, 1))
+    a.top = w.start
+    for i in w.start..w.end {
+        v.row(tui.Box { width: .Fill }) { mut v =>
+            put_cursor(mut v, i == a.cursor)
+            put_text(mut v, "${pad_end(actions[i].name, 12)}${actions[i].description}", if i == a.cursor { C_ORANGE } else { C_MUTED })
+        }
+    }
+    put_footer(mut v, w.start, actions.len() - w.end, a.status, C_GRAY, "↑↓ move · ⏎ select · q / Esc cancel")
+}
+
+priv fn draw_reconcile(mut a: App, mut v: tui.View<Msg>, rows: u64) {
+    let n = a.drift.len()
+    put_bold(mut v, "dotfiles reconcile", C_BLUE)
+    put_text(mut v, "$n mismatch${if n == 1 { "" } else { "es" }} between this machine and packages/bundle", C_GRAY)
+    put_text(mut v, " ", C_DIM)
+    let width: u64 = 10
+    let removing: u64 = 0
+    for r in a.drift {
+        width = std.num.max(width, char_count(r.id))
+        if r.chosen == "remove" { removing += 1 }
+    }
+    // room for a heading and a blank row per group
+    let w = window_for(a.top, n, a.cursor, std.num.max(rows.saturating_sub(13), 1))
+    a.top = w.start
+    let group = ""
+    for i in w.start..w.end {
+        let r = a.drift[i].clone()
+        if r.group != group {
+            if group != "" { put_text(mut v, " ", C_DIM) }
+            put_bold(mut v, r.group, C_ORANGE)
+            group = r.group.clone()
+        }
+        v.row(tui.Box { width: .Fill }) { mut v =>
+            put_cursor(mut v, i == a.cursor)
+            put_text(mut v, pad_end(r.id, width + 2), if i == a.cursor { C_FG } else { C_MUTED })
+            for c in r.choices {
+                if c == r.chosen {
+                    put_bold(mut v, "[$c] ", if c == "remove" { C_RED } else { C_GREEN })
+                } else {
+                    put_text(mut v, " $c  ", C_DIM)
+                }
+            }
+        }
+    }
+    put_footer(mut v, w.start, n - w.end, "$removing to uninstall — you will be asked to confirm before anything is removed",
+        if removing > 0 { C_RED } else { C_GRAY }, "↑↓ move · space/←→ change · ⏎ apply · q cancel")
+}
+
+const SPINNER: [str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+
+priv fn draw_window(a: App, mut v: tui.View<Msg>) {
+    let f = a.frame
+    v.overlay("window", tui.Overlay {
+        anchor: .Absolute, offset_x: f.x.to_i16(), offset_y: f.y.to_i16(),
+        width: .Fixed(f.w.to_u16()), height: .Fixed(f.h.to_u16()), padding: .x(1),
+        background: tui.Color.hex(C_BASE), border: .Single, border_color: tui.Color.hex(if a.busy { C_BLUE } else { C_DIM }),
+        backdrop_alpha: 110, trap_focus: false,
+    }) { mut v => draw_command(a, mut v) }
+}
+
+priv fn draw_command(a: App, mut v: tui.View<Msg>) {
+    let snap = a.term.snapshot()
+    let below = a.term.viewport_offset()
+    let above = a.term.scrollback_len() - below
+    put_title(mut v, a.title, if above > 0 { "↑ $above more" } else { "" }, C_DIM)
+    let first = a.term.total_rows().saturating_sub(a.term.rows() + below)
+    let marked = a.term.selection()
+    v.col(tui.Box { width: .Fill, height: .Fixed(a.term.rows().to_u16()), clip: true }) { mut v =>
+        for i in 0..snap.rows.len() {
+            let cursor: Option<u64> = match snap.cursor {
+                .Visible { row, col, .. } => if a.typing && row == i { .Some(col) } else { .None },
+                .Hidden | .ScrolledAway => .None,
+            }
+            draw_pane_row(mut v, snap.rows[i], first + i, marked, cursor)
+        }
+    }
+    v.spacer(.Hug, .Fill)
+    if a.question != "" {
+        put_text(mut v, "${a.question}${if a.yes_by_default { " [Y/n]" } else { " [y/N]" }}", C_YELLOW)
+        put_text(mut v, "y yes · n no · ⏎ ${if a.yes_by_default { "yes" } else { "no" }}", C_HINT)
+        return
+    }
+    if a.busy {
+        let ran = std.perf.now_ns().saturating_sub(a.started)
+        let line = "${SPINNER[ran / 90_000_000 % 10]} ${elapsed_text(ran)}"
+        if a.step is .Some(s) { line.push(" · [${s.index + 1}/${s.total}] ${a.step_title}") }
+        put_text(mut v, line, C_ORANGE)
+    } else {
+        put_text(mut v, "⏎ / q close", C_HINT)
+    }
+    if a.typing {
+        put_text(mut v, "your keys go to this command · wheel scrolls · drag copies", C_GREEN)
+    } else if below > 0 {
+        put_text(mut v, "↓ $below more · G / End to follow again · drag copies", C_YELLOW)
+    } else {
+        put_text(mut v, "↑↓ scroll · PgUp/PgDn page · g top · drag copies${if a.busy { " · ^c interrupt" } else { "" }}", C_HINT)
+    }
+}
+
+/// Whether the cell is inside the selection.
+priv fn is_marked(marked: Option<vt.Selection>, row: u64, col: u64) -> bool {
+    let .Some(s) = marked else { return false }
+    let (from, to) = s.ordered()
+    (row > from.abs_row || (row == from.abs_row && col >= from.col)) && (row < to.abs_row || (row == to.abs_row && col <= to.col))
+}
+
+/// Whether the cell is drawn reversed: selected, or under the cursor of a command being typed to.
+priv fn is_lit(marked: Option<vt.Selection>, row: u64, cursor: Option<u64>, col: u64) -> bool {
+    is_marked(marked, row, col) != (cursor == .Some(col))
+}
+
+priv fn draw_pane_row(mut v: tui.View<Msg>, row: vt.RowSnapshot, abs_row: u64, marked: Option<vt.Selection>, cursor: Option<u64>) {
+    v.rich(.{ foreground: tui.Color.hex(C_MUTED), width: .Fill }) { mut v =>
+        let at: u64 = 0
+        for r in row.runs {
+            draw_gap(mut v, row, at, r.start_col, cursor)
+            let base = tui.Style {
+                foreground: tui.Color.from_raw(r.style.fg.raw()),
+                background: tui.Color.from_raw(r.style.bg.raw()),
+                attributes: r.style.attrs,
+                underline: !(r.style.underline is .None),
+            }
+            let flipped = base
+            flipped.reverse = !base.reverse
+            if marked.is_none() && cursor.is_none() {
+                v.span(r.text, base)
+            } else if r.pinned {
+                // wide or joined characters: mark the whole run
+                v.span(r.text, if is_lit(marked, abs_row, cursor, r.start_col) || is_lit(marked, abs_row, cursor, r.end_col - 1) { flipped } else { base })
+            } else {
+                let from: u64 = 0
+                while from < r.text.len() {
+                    let on = is_lit(marked, abs_row, cursor, r.start_col + from)
+                    let to = from + 1
+                    while to < r.text.len() && is_lit(marked, abs_row, cursor, r.start_col + to) == on { to += 1 }
+                    v.span(r.text[from..to], if on { flipped } else { base })
+                    from = to
+                }
+            }
+            at = r.end_col
+        }
+        draw_gap(mut v, row, at, std.u64.MAX, cursor)
+    }
+}
+
+/// Blank cells from `from` to `to`, keeping any background they have.
+priv fn draw_gap(mut v: tui.View<Msg>, row: vt.RowSnapshot, from: u64, to: u64, cursor: Option<u64>) {
+    if cursor is .Some(c) && c >= from && c < to {
+        draw_gap(mut v, row, from, c, .None)
+        v.span(" ", tui.Style { reverse: true })
+        return draw_gap(mut v, row, c + 1, to, .None)
+    }
+    let at = from
+    for b in row.bg_spans {
+        let start = std.num.max(b.start_col, from)
+        let end = std.num.min(b.end_col, to)
+        if start >= end { continue }
+        if start > at { v.span(repeated(" ", start - at)) }
+        v.span(repeated(" ", end - start), tui.Style { background: tui.Color.from_raw(vt.PackedColor.from_color(b.color).raw()) })
+        at = end
+    }
+    if to != std.u64.MAX && to > at { v.span(repeated(" ", to - at)) }
+}

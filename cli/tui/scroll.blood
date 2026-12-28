@@ -1,0 +1,63 @@
+/// Which part of a list that is taller than the terminal to show.
+namespace dotfiles
+
+/// The visible part, `start` up to but not including `end`.
+@derive(Copy, Eq, Show)
+pub struct Window { start: u64, end: u64 }
+
+/// Scrolls only as far as the cursor needs. `before` is where the window started last time.
+pub fn window_for(before: u64, total: u64, focus: u64, viewport: u64) -> Window {
+    let size = std.num.max(1, std.num.min(viewport, total))
+    let last = if total > size { total - size } else { 0 }
+    let start = std.num.min(before, last)
+    if focus < start { start = focus } else if focus >= start + size { start = focus + 1 - size }
+    start = std.num.min(start, last)
+    Window { start, end: std.num.min(total, start + size) }
+}
+
+/// The same for items of different heights. Shows at least one item, even one that does not fit.
+pub fn fit_window(heights: Vec<u64>, focus: u64, viewport: u64, before: u64) -> Window {
+    if heights.len() == 0 { return Window { start: 0, end: 0 } }
+    let target = std.num.min(focus, heights.len() - 1)
+    let start = std.num.min(before, target)
+    let end = fit_end(heights, start, viewport)
+    while target >= end && start < target {
+        start += 1
+        end = fit_end(heights, start, viewport)
+    }
+    Window { start, end }
+}
+
+priv fn fit_end(heights: Vec<u64>, from: u64, viewport: u64) -> u64 {
+    let used: u64 = 0
+    let end = from
+    while end < heights.len() {
+        if used + heights[end] > std.num.max(viewport, 1) && end > from { break }
+        used += heights[end]
+        end += 1
+    }
+    end
+}
+
+/// Rows `text` takes once wrapped, after `prefix` columns on its first line.
+pub fn wrapped_rows(text: str, columns: u64, prefix: u64) -> u64 {
+    let width = std.num.max(columns, 1)
+    std.num.max(1, (prefix + char_count(text) + width - 1) / width)
+}
+
+/// "↑ 3 above · ↓ 2 below", or nothing when all of it shows.
+pub fn hidden_text(above: u64, below: u64) -> str {
+    let parts: Vec<str> = []
+    if above > 0 { parts.push("↑ $above above") }
+    if below > 0 { parts.push("↓ $below below") }
+    joined(parts, " · ")
+}
+
+priv fn two_digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// `m:ss`, or `h:mm:ss` from an hour on.
+pub fn elapsed_text(ns: u64) -> str {
+    let s = ns / 1_000_000_000
+    if s >= 3600 { return "${s / 3600}:${two_digits(s / 60 % 60)}:${two_digits(s % 60)}" }
+    "${s / 60}:${two_digits(s % 60)}"
+}

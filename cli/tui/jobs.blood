@@ -1,0 +1,213 @@
+/// The work behind the dashboard. It runs on worker threads and reports to the screen by message, so the
+/// screen never waits for a command.
+namespace dotfiles
+
+pub enum Job {
+    Command { name: str },
+    Update { ids: Vec<str> },
+    Reconcile { rows: Vec<DriftRow> },
+    OptIn { name: str, action: str },
+    Fix { id: str },
+    Drift,
+    ResolverStatus,
+}
+
+pub enum Msg {
+    /// Bytes a command wrote to its terminal.
+    Output { bytes: Vec<u8> },
+    Log { level: Level, text: str },
+    Step { index: u64, total: u64, title: str },
+    Done { code: u8 },
+    Fixed { id: str, said: str },
+    Drift { rows: Option<Vec<DriftRow>> },
+    MenuDetail { lines: Vec<str> },
+    /// The running command started or stopped reading the keyboard.
+    Typing { on: bool },
+    /// The worker waits for the answer.
+    Ask { question: str, yes_by_default: bool },
+    Stowed { linked: u64, conflicts: u64, reclaim: u64 },
+    /// Result `index` of status run `run`.
+    Checked { run: u64, index: u64, finding: Finding },
+}
+
+/// Hands over messages and wakes the screen. False once the screen is gone.
+priv fn tell(inbox: std.sync.Channel<Msg>, waker: terminal.Waker, move msg: Msg) -> bool needs { terminal.TermWakeSys } {
+    let sent = inbox.send(move msg).is_ok()
+    let _ = waker.wake()
+    sent
+}
+
+/// Commands inside the app: everything they print, ask and read goes through its window.
+pub layer Screen.Pane(
+    inbox: std.sync.Channel<Msg>,
+    answers: std.sync.Channel<u8>,
+    typed: std.sync.Channel<Vec<u8>>,
+    size: std.sync.Atomic<u64>,
+    waker: terminal.Waker,
+): Screen needs { Vars, std.sys.Fs, std.sys.Clock, terminal.TermWakeSys, pty.PtySys, std.os.Libc } {
+    fn log(level: Level, message: str) {
+        let _ = tell(inbox, waker, .Log { level, text: message.clone() })
+    }
+
+    fn run(argv: Vec<str>, cwd: str, keyboard: bool) -> u8 {
+        run_in_pane(argv, cwd, keyboard, inbox, typed, size, waker)
+    }
+
+    fn one_terminal() -> bool { false }
+
+    fn confirm(question: str, yes_by_default: bool) -> bool {
+        if !tell(inbox, waker, .Ask { question: question.clone(), yes_by_default }) { return false }
+        (answers.recv() ?? 0) == 1
+    }
+
+    fn step(index: u64, total: u64, title: str) {
+        let _ = tell(inbox, waker, .Step { index, total, title: title.clone() })
+    }
+
+    fn paint(code: str, text: str) -> str { "\x1b[${code}m$text\x1b[0m" }
+}
+
+/// Packs the pane's size into one number the screen and the worker share.
+pub fn pack_size(rows: u64, cols: u64) -> u64 { (rows << 32) | cols }
+
+priv fn win_size(packed: u64) -> pty.WinSize { pty.WinSize.new((packed >> 32).to_u16(), (packed & 65535).to_u16()) }
+
+const PANE_POLL_MS: i64 = 40
+
+/// The window is this emulator, not the terminal the app runs in.
+priv fn pane_vars() -> Vec<(str, str)> needs { Vars } {
+    let out = Vars.all().filter { v => v.0 != "TERM" && v.0 != "COLORTERM" }
+    out.push(("TERM", "xterm-256color"))
+    out.push(("COLORTERM", "truecolor"))
+    out
+}
+
+/// Runs `argv` in a terminal of its own, because brew and friends say much less to a pipe. Without
+/// `keyboard` its input is /dev/null, so a prompt nobody expected fails at once instead of waiting. With it,
+/// the user's keys arrive here: a sudo password, an editor.
+priv fn run_in_pane(
+    argv: Vec<str>, cwd: str, keyboard: bool, inbox: std.sync.Channel<Msg>, typed: std.sync.Channel<Vec<u8>>,
+    size: std.sync.Atomic<u64>, waker: terminal.Waker,
+) -> u8 needs { Vars, std.sys.Clock, terminal.TermWakeSys, pty.PtySys, std.os.Libc } {
+    let args: Vec<str> = ["-c", if keyboard { "exec \"$$@\"" } else { "exec \"$$@\" < /dev/null" }, "sh"]
+    for a in argv { args.push(a.clone()) }
+    let now = size.load(.Acquire)
+    let options = pty.SpawnOptions { cwd: cwd.clone(), env: .Clear(pane_vars()), size: win_size(now) }
+    let started = try pty.Pty.spawn("/bin/sh", args, options)
+    let p = match move started {
+        .Ok(got) => got,
+        .Err(_) => return 127,
+    }
+    // A Ctrl-C pressed while nothing ran in the pane must not reach this program.
+    while typed.try_recv() is .Ok(_) {}
+    if keyboard { let _ = tell(inbox, waker, .Typing(true)) }
+    defer { if keyboard { let _ = tell(inbox, waker, .Typing(false)) } }
+    let poll = std.time.millis(if keyboard { 8 } else { PANE_POLL_MS })
+    let buf = std.bytes.Bytes.new()
+    let exited = false
+    loop {
+        let want = size.load(.Acquire)
+        if want != now {
+            now = want
+            p.resize(win_size(now)) ?? ()
+        }
+        // keys, and the answers the emulator gives to a program's terminal queries
+        while typed.try_recv() is .Ok(bytes) { p.write_all(bytes) ?? () }
+        buf.clear()
+        match try p.read_within(mut buf, poll) {
+            .Ok(n) => {
+                if n == 0 { break }
+                if !tell(inbox, waker, .Output { bytes: buf.view_of().to_vec() }) {
+                    let _ = pty.Pty.kill_and_close(move p)
+                    return 130
+                }
+            },
+            // Nothing for a while. Once the program has ended, that means the output is complete, even when
+            // something it left behind still holds the terminal.
+            .Err(e) => {
+                if !(e.kind is .TimedOut) || exited { break }
+                exited = p.try_wait().is_some()
+            },
+        }
+    }
+    // It may close its output and keep working. Closing the terminal now would kill it.
+    while p.try_wait().is_none() { std.sys.Clock.sleep(std.time.millis(PANE_POLL_MS)) }
+    match pty.Pty.close(move p) {
+        .Exited(code) => code.to_u8(),
+        .Signaled(n) => 128 + n.to_u8(),
+        .Unknown => 1,
+    }
+}
+
+/// Takes jobs one at a time until the screen closes the queue.
+pub fn work(
+    m: Machine, look: Look, jobs: std.sync.Channel<Job>, inbox: std.sync.Channel<Msg>, answers: std.sync.Channel<u8>,
+    typed: std.sync.Channel<Vec<u8>>, size: std.sync.Atomic<u64>, waker: terminal.Waker,
+) needs { Vars, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Signals, std.tasks.Tasks, terminal.TermWakeSys, pty.PtySys, std.os.Libc } {
+    while (try jobs.recv()) is .Ok(job) {
+        provide { Screen.Pane(inbox, answers, typed, size, waker) } {
+            let answer: Msg = try {
+                match job {
+                    .Command(name) => {
+                        // it serves a page until Ctrl-C, which would tie up the pane
+                        if name == "keys" {
+                            info("run `dotfiles keys` from a shell — it serves a page until interrupted")
+                            Msg.Done(0)
+                        } else {
+                            Msg.Done(run_command(m, look, name, [])?)
+                        }
+                    },
+                    .Update(ids) => Msg.Done(run_update(m, ids, false, look)),
+                    .Reconcile(rows) => Msg.Done(apply_reconcile(m, rows)?),
+                    .OptIn { name, action } => Msg.Done(run_command(m, look, name, [action.clone()])?),
+                    .Fix(id) => Msg.Fixed { id: id.clone(), said: run_fix(m, look, id)? },
+                    .Drift => Msg.Drift(drift_rows(m)?),
+                    .ResolverStatus => Msg.MenuDetail(resolver_status(m)),
+                }
+            } catch {
+                e => match job {
+                    .Fix(id) => Msg.Fixed { id: id.clone(), said: "fix failed: $e" },
+                    .Drift => Msg.Drift(.None),
+                    _ => {
+                        error("$e")
+                        Msg.Done(1)
+                    },
+                },
+            }
+            let _ = tell(inbox, waker, move answer)
+        }
+    }
+}
+
+/// Reads the machine's status. Each request is a run number, or a single check to repeat in that run.
+pub struct StatusRequest { run: u64, only: Option<u64> }
+
+/// Several of these run at once, so a check that hangs on the network cannot hold up the next request.
+/// `current` is the newest run; checks of an older one that have not started are skipped.
+pub fn watch_status(
+    m: Machine, requests: std.sync.Channel<StatusRequest>, current: std.sync.Atomic<u64>,
+    inbox: std.sync.Channel<Msg>, waker: terminal.Waker,
+) needs { Vars, std.sys.Fs, std.sys.Process, std.tasks.Tasks, terminal.TermWakeSys } {
+    let checks = doctor_checks(m)
+    while (try requests.recv()) is .Ok(r) {
+        if r.only is .Some(i) {
+            let _ = tell(inbox, waker, .Checked { run: r.run, index: i, finding: run_check(m, checks[i]) })
+            continue
+        }
+        if (try plan_stow(m.home_dirs(), m.home)) is .Ok(plan) {
+            let _ = tell(inbox, waker, .Stowed { linked: plan.count(.Ok), conflicts: plan.count(.Conflict), reclaim: plan.count(.Reclaim) })
+        }
+        let indexes: Vec<u64> = []
+        for i in 0..checks.len() { indexes.push(i) }
+        let _ = std.tasks.par_map_dynamic(indexes, 1, { i =>
+            current.load(.Acquire) == r.run && tell(inbox, waker, .Checked { run: r.run, index: i, finding: run_check(m, checks[i]) })
+        })
+    }
+}
+
+/// Read-only and needs no sudo, so the menu opens on it.
+pub fn resolver_status(m: Machine) -> Vec<str> needs { Vars, std.sys.Fs, std.sys.Process } {
+    let lines: Vec<str> = []
+    for l in probe(["/bin/bash", m.in_repo("bin/resolver-install"), "status"]).stdout.split("\n") { if l != "" { lines.push(l.clone()) } }
+    if lines.len() == 0 { ["status unavailable"] } else { lines }
+}

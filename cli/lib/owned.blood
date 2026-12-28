@@ -1,0 +1,53 @@
+/// What this repo places in $$HOME: the directories the stow tree mirrors, and the skills links. Nothing
+/// else under those application directories is ours to scan, let alone delete.
+namespace dotfiles
+
+priv fn mirrored(source: str, target: str, mut out: Vec<str>) needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(source) ?? [] {
+        if !(e.kind is .Dir) { continue }
+        add_new(mut out, std.path.join(target, e.name))
+        mirrored(std.path.join(source, e.name), std.path.join(target, e.name), mut out)
+    }
+}
+
+/// Broken links in the directories we place files into, for the report. Some may be another program's, and a
+/// skills link inside a mirrored directory is listed by both scans, as it always was.
+pub fn broken_links(m: Machine) -> Vec<str> needs { std.sys.Fs } {
+    let dirs: Vec<str> = []
+    for source in m.home_dirs() { mirrored(source, m.home, mut dirs) }
+    let out: Vec<str> = []
+    // one level each is enough: every directory we mirror is in the list itself
+    for dir in dirs {
+        for e in std.sys.Fs.list(dir) ?? [] {
+            let path = std.path.join(dir, e.name)
+            if e.kind is .Symlink && !path_exists(path) { out.push(path) }
+        }
+    }
+    for link in [m.agents_skills(), m.claude_skills(), m.pi_skills()] {
+        if link_target(link).is_some() && !path_exists(link) { out.push(link.clone()) }
+    }
+    out.sort()
+    out
+}
+
+/// Whether a broken link is ours to delete: it leads exactly where we would have pointed it.
+pub fn is_our_link(m: Machine, path: str) -> bool needs { std.sys.Fs } {
+    let .Some(to) = link_target(path) else { return false }
+    if path == m.agents_skills() { return to == m.skills_src }
+    if path == m.claude_skills() || path == m.pi_skills() { return to == m.agents_skills() }
+    // seen through a folded link, the entry is the repo's own file or someone else's
+    // stow only makes relative links, so an absolute one is someone's own
+    if to.starts_with("/") || linked_ancestor(path, m.home).is_some() || !path.starts_with("${m.home}/") { return false }
+    let rel = path[m.home.len() + 1..].clone()
+    let leads_to = absolute(dir_name(path), to)
+    m.home_dirs().any({ d => leads_to == std.path.join(d, rel) })
+}
+
+pub fn count_files(dir: str) -> u64 needs { std.sys.Fs } {
+    let n: u64 = 0
+    for e in std.sys.Fs.list(dir) ?? [] {
+        if e.kind is .Dir { n += count_files(std.path.join(dir, e.name)) }
+        if e.kind is .File { n += 1 }
+    }
+    n
+}

@@ -14,8 +14,9 @@ only **deploys** them.
 ## Structure
 
 ```
-dotfiles              # bash shim — ensures bun exists, then runs src/cli.ts
-src/                  # the CLI (TypeScript): init / update / doctor / skills / Pi plugins / stow
+dotfiles              # bash shim — installs the pinned Blood compiler, builds cli/, runs it
+cli/                  # the CLI (Blood): init / update / doctor / skills / Pi plugins / stow
+src/                  # the same CLI in TypeScript — the fallback when Blood can't be built
 bin/unquarantine*      # standalone macOS cleaner and opt-in installer
 config/unquarantine.conf # cleaner settings
 LaunchAgents/         # launchd template; installer generates absolute paths
@@ -39,6 +40,10 @@ INSTALL.md            # setup steps + the spec `dotfiles` implements
 AGENTS.md             # repo conventions for agents/humans
 ```
 
+The Blood compiler is pinned (`toolchain:` in `cli/package.blood`), because Blood is pre-alpha and changes
+often. To upgrade it, follow [AGENTS.md → NOTES](./AGENTS.md#notes): the version, the checksums in
+`cli/toolchain.sha256` and `cli/package.lock` move together.
+
 ## Bootstrap (fresh machine)
 
 Both repos are **public**, so no SSH/auth is needed to clone — SSH (via 1Password) is
@@ -52,7 +57,8 @@ xcode-select --install                 # git + build tools
 #    Install the 1Password app, sign in, and enable Settings → Developer → "Use the SSH agent"
 #    (this is a GUI step; it's what makes git signing + pushes work later)
 
-# 1. Clone over HTTPS (public) and run the installer
+# 1. Clone over HTTPS (public) and run the installer.
+#    The first run downloads the Blood compiler (SHA-256 checked) and builds the CLI, about half a minute.
 git clone https://github.com/prezus/dotfiles.git ~/Projects/dotfiles
 cd ~/Projects/dotfiles
 ./dotfiles init                        # brew → rust → packages → bun → Plannotator → stow → hooks → mise → Pi → ssh → fish → skills

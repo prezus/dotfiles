@@ -1,0 +1,34 @@
+/// Asking a git remote what it has, without ever asking the user to sign in.
+///
+/// GitHub answers "authenticate" for a repo that was deleted or made private, so a plain
+/// `git ls-remote` opens a Keychain dialog no login can satisfy. Here every credential path is off.
+namespace dotfiles
+
+@derive(Copy, Eq)
+pub enum RemoteState { Ok, Gone, Unknown }
+
+/// Network trouble is `Unknown`, never `Gone`.
+pub fn remote_state(r: RunResult) -> RemoteState {
+    if r.ok() { return .Ok }
+    let said = std.text.lower(r.stderr)
+    for gone in [
+        "repository not found", "could not read username", "terminal prompts disabled", "authentication failed",
+        "returned error: 401", "returned error: 403", "returned error: 404",
+        "does not appear to be a git repository", "permission denied (publickey)",
+    ] {
+        if said.contains(gone) { return .Gone }
+    }
+    .Unknown
+}
+
+pub fn ls_remote(args: Vec<str>) -> RunResult needs { Vars, std.sys.Fs, std.sys.Process } {
+    // an empty credential.helper clears Homebrew's system osxkeychain one
+    let argv: Vec<str> = [
+        "/usr/bin/env", "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=", "SSH_ASKPASS=",
+        "GIT_SSH_COMMAND=ssh -o BatchMode=yes -o ConnectTimeout=15",
+        "git", "-c", "credential.helper=", "-c", "core.askPass=",
+        "-c", "http.lowSpeedLimit=1000", "-c", "http.lowSpeedTime=15", "ls-remote", "--quiet",
+    ]
+    for a in args { argv.push(a.clone()) }
+    probe(argv)
+}

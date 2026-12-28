@@ -1,0 +1,113 @@
+/// The repairs `doctor` can make, by check id.
+namespace dotfiles
+
+/// What the fix for this check does, or `None` when there is none.
+pub fn fix_label(m: Machine, id: str) -> Option<str> {
+    match id {
+        "rustup" => .Some("install rustup + toolchains"),
+        "agent-pi" => .Some("install pinned Pi plugins"),
+        "stow-drift" => .Some("re-stow home/ + overlay"),
+        "cargo-tools" => .Some("install missing crates"),
+        "go-tools" => .Some("install missing go tools"),
+        "pwsh-modules" => .Some("install missing PowerShell modules"),
+        "bun-globals" => .Some("install bun globals"),
+        "fisher" => .Some("install fisher + plugins"),
+        "missing-packages" => .Some("install declared packages"),
+        "login-shell" => .Some("set the login shell"),
+        "fish-completions" => .Some("regenerate completions"),
+        "skills-agents" | "skills-claude" | "skills-pi" => .Some("wire skills symlinks"),
+        "untracked-packages" => .Some(if m.is_darwin() { "append to packages/bundle" } else { "append to packages/arch.txt or aur.txt" }),
+        "repo-hooks" => .Some("wire the repo's hooks"),
+        "broken-symlinks" => .Some("remove broken links"),
+        _ => .None,
+    }
+}
+
+priv fn said(code: u8, done: str, failed: str) -> str { if code == 0 { done.clone() } else { failed.clone() } }
+
+/// Runs the fix and says in one line what happened.
+pub fn run_fix(m: Machine, look: Look, id: str) -> str needs { Vars, Screen, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError } {
+    match id {
+        "rustup" => said(rust(m)?, "rust toolchains installed", "install rustup + toolchains failed"),
+        "agent-pi" => said(pi(m, ["install"], look)?, "Pi plugins reconciled", "install pinned Pi plugins failed"),
+        "stow-drift" => said(stow(m, [])?, "stow re-applied", "re-stow home/ + overlay failed"),
+        "cargo-tools" | "go-tools" | "pwsh-modules" => said(lang_tools_command(m)?, "language tools installed", "installing language tools failed"),
+        "bun-globals" => said(bun_globals(m)?, "bun globals installed", "install bun globals failed"),
+        "fisher" => said(fish(m)?, "fisher plugins installed", "install fisher + plugins failed"),
+        "missing-packages" => install_packages(m)?.detail,
+        "login-shell" => fix_login_shell(m),
+        "fish-completions" => "regenerated ${generate_completions(m)?}/${m.completion_tools().len()} completions",
+        "skills-agents" | "skills-claude" | "skills-pi" => said(skills(m, ["install"])?, "skills symlinks wired", "skills install failed"),
+        "untracked-packages" => fix_untracked(m)?,
+        "repo-hooks" => if wire_hooks(m) { "repo hooks wired" } else { "git config core.hooksPath failed" },
+        "broken-symlinks" => {
+            // The report lists every broken link in these directories. Only ours are deleted.
+            let broken = broken_links(m)
+            let removed: u64 = 0
+            for path in broken { if is_our_link(m, path) && (try std.sys.Fs.remove(path)).is_ok() { removed += 1 } }
+            "removed $removed/${broken.len()} broken symlink(s)"
+        },
+        _ => "nothing to fix",
+    }
+}
+
+/// The record may already say fish while this session still carries the old `$$SHELL`; chsh cannot fix that.
+priv fn fix_login_shell(m: Machine) -> str needs { Vars, Screen, std.sys.Fs, std.sys.Process } {
+    let .Some(path) = which("fish") else { return "fish is not installed" }
+    if (login_shell(m) ?? "").ends_with("fish") {
+        let code = Screen.run(["systemctl", "--user", "set-environment", "SHELL=$path"], "", false)
+        return said(code, "session SHELL updated — new terminals get fish (log out to make it stick)", "could not update the session SHELL; log out and back in")
+    }
+    said(Screen.run(["chsh", "-s", path.clone()], "", true), "login shell → $path (log out/in to apply)", "chsh failed")
+}
+
+/// Declares what was installed by hand. An entry someone removed from a manifest but has not uninstalled
+/// yet looks the same, and appending would undo that removal, so those are left for `reconcile`.
+priv fn fix_untracked(m: Machine) -> str needs { Vars, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let have = installed_packages(m)?
+    if have.len() == 0 { return "untracked packages — could not read ${manager_label(m)} state" }
+    let declared = declared_packages(m)?
+    // An empty manifest is a mistake to look at, not a reason to declare the whole machine.
+    if declared.len() == 0 { return "nothing declared, so nothing is untracked" }
+    let lines = undeclared_packages(m, have, declared)?
+    if lines.len() == 0 { return "nothing untracked" }
+    let removed = removed_entries(m)?
+    let fresh = lines.filter { l => !removed.contains(l) }
+    let left = lines.len() - fresh.len()
+    if fresh.len() == 0 {
+        return "$left entr${if left == 1 { "y" } else { "ies" }} removed from the manifest but still installed — run: dotfiles reconcile"
+    }
+    declare_packages(m, fresh)?
+    let done = "appended ${fresh.len()} entr${if fresh.len() == 1 { "y" } else { "ies" }} — review git diff"
+    if left == 0 { done } else { "$done (skipped $left pending removal — run: dotfiles reconcile)" }
+}
+
+/// Entries a manifest held once, in an uncommitted change or anywhere in its history, and does not now.
+pub fn removed_entries(m: Machine) -> Vec<str> needs { Vars, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    let declared = declared_packages(m)?
+    for file in manifests(m) {
+        let path = m.package_file(file)
+        let kind = if m.is_darwin() { "" } else if file.ends_with("aur.txt") { "aur" } else { "pacman" }
+        // git runs in the repo: from elsewhere it refuses the path and this guard would quietly be empty
+        let queries: Vec<(Vec<str>, str)> = [
+            (["git", "diff", "--", path.clone()], "-"),
+            (["git", "diff", "--cached", "--", path.clone()], "-"),
+            (["git", "log", "-p", "--format=", "--", path.clone()], "+"),
+        ]
+        for q in queries {
+            let r = probe(q.0, m.root)
+            if !r.ok() { continue }
+            for l in diff_entries(r.stdout, q.1, kind) { if !declared.contains(l) { add_new(mut out, l) } }
+        }
+    }
+    out
+}
+
+/// The entries on lines a diff adds or removes. `---` and `+++` are file headers, not entries.
+pub fn diff_entries(diff: str, sign: str, kind: str) -> Vec<str> {
+    let body = ""
+    for l in diff.split("\n") { if l.starts_with(sign) && !l.starts_with(repeated(sign, 3)) { body.push("${l[1..]}\n") } }
+    // `brew "x" , link: false` keeps a space when its options go
+    if kind == "" { normalize_bundle(body).map { l => l.trim() } } else { name_list(body, kind) }
+}

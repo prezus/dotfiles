@@ -1,0 +1,192 @@
+/// A model of what `stow -R` will do. Deliberately not a reimplementation: GNU Stow still performs
+/// every change, so the worst a bug here can do is show a wrong preview.
+namespace dotfiles
+
+@derive(Copy, Eq)
+pub enum StowKind {
+    /// The link already points where it should.
+    Ok
+    /// Nothing is there; stow will link it.
+    Create
+    /// Our link, pointing at the wrong place. `stow -R` fixes it.
+    Relink
+    /// Not ours, but its bytes are identical, so taking it over loses nothing.
+    Reclaim
+    /// Not ours and different. This is what makes stow fail.
+    Conflict
+}
+
+@derive(Copy, Eq)
+pub enum ConflictReason { RealFile, RealDir, ForeignLink, AbsoluteLink, OverlayCollision }
+
+pub fn ConflictReason.text(r: ConflictReason) -> str {
+    match r {
+        .RealFile => "a real file exists here",
+        .RealDir => "a real directory exists where a file belongs",
+        .ForeignLink => "a symlink pointing outside the repo",
+        .AbsoluteLink => "an absolute symlink — stow only claims relative ones",
+        .OverlayCollision => "supplied by more than one stow package — see AGENTS.md PLATFORMS",
+    }
+}
+
+pub struct StowAction {
+    kind: StowKind,
+    /// Relative to the target directory.
+    path: str,
+    link: str,
+    target: str,
+    /// Links a whole directory in one go.
+    folds: bool = false,
+    /// What the blocking link says today; `None` when a real file is in the way.
+    current: Option<str> = .None,
+    reason: ConflictReason = .RealFile,
+    /// `--adopt` can take this file.
+    adoptable: bool = false,
+}
+
+pub struct StowPlan { actions: Vec<StowAction> }
+
+pub fn StowPlan.of(p: StowPlan, kind: StowKind) -> Vec<StowAction> { p.actions.filter { a => a.kind == kind } }
+
+pub fn StowPlan.count(p: StowPlan, kind: StowKind) -> u64 {
+    let n: u64 = 0
+    for a in p.actions { if a.kind == kind { n += 1 } }
+    n
+}
+
+/// All packages together, never one plan per package: stow folds a directory only when a single
+/// package supplies it, so the suppliers must be counted first.
+pub fn plan_stow(sources: Vec<str>, target_dir: str) -> StowPlan needs { std.sys.Fs } fails { std.sys.IoError } {
+    let plan = StowPlan { actions: [] }
+    // a distro overlay may not exist in this checkout
+    let present: Vec<str> = []
+    for s in sources { if entry_at(s).is_some() { present.push(s.clone()) } }
+    visit_children(mut plan, present, sources, target_dir, "")?
+    plan
+}
+
+priv fn visit_children(mut plan: StowPlan, owners: Vec<str>, sources: Vec<str>, target_dir: str, rel: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dirs: Vec<str> = []
+    let names: Vec<str> = []
+    for owner in owners {
+        let dir = if rel == "" { owner.clone() } else { std.path.join(owner, rel) }
+        if !is_real_dir(dir) { continue }
+        dirs.push(owner.clone())
+        for e in std.sys.Fs.list(dir)? {
+            if !names.contains(e.name) { names.push(e.name.clone()) }
+        }
+    }
+    names.sort()
+    for name in names {
+        visit(mut plan, dirs, sources, target_dir, if rel == "" { name.clone() } else { "$rel/$name" })?
+    }
+}
+
+priv fn is_real_dir(path: str) -> bool needs { std.sys.Fs } {
+    if entry_at(path) is .Some(st) { st.kind is .Dir } else { false }
+}
+
+priv fn visit(mut plan: StowPlan, candidates: Vec<str>, sources: Vec<str>, target_dir: str, rel: str)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let owners: Vec<str> = []
+    for c in candidates { if entry_at(std.path.join(c, rel)).is_some() { owners.push(c.clone()) } }
+    if owners.len() == 0 { return }
+
+    let src = std.path.join(owners[0], rel)
+    let link = std.path.join(target_dir, rel)
+    let act = StowAction { kind: .Conflict, path: rel.clone(), link: link.clone(), target: std.path.relative(dir_name(link), src) }
+    let src_is_dir = is_real_dir(src)
+
+    // The same file twice cannot be resolved; the same directory just cannot fold.
+    if owners.len() > 1 {
+        if src_is_dir { return visit_children(mut plan, owners, sources, target_dir, rel)? }
+        act.reason = .OverlayCollision
+        plan.actions.push(act)
+        return
+    }
+
+    let there = entry_at(link)
+    // lstat follows links in the parent. Without this, a file reached through a folded package
+    // directory looks like an identical real file, and reclaiming it would move the repo's own copy.
+    if linked_ancestor(link, target_dir) is .Some(up) {
+        let leads_to = absolute(dir_name(up.path), up.current)
+        if !sources.any({ s => is_within(s, leads_to) }) {
+            act.reason = .ForeignLink
+            act.current = .Some(up.current.clone())
+            plan.actions.push(act)
+            return
+        }
+        if there.is_some() {
+            if "$leads_to${link[up.path.len()..]}" == src {
+                act.kind = .Ok
+            } else {
+                act.kind = .Relink
+                act.current = .Some(up.current.clone())
+            }
+            plan.actions.push(act)
+            return
+        }
+    }
+
+    let .Some(st) = there else {
+        act.kind = .Create
+        act.folds = src_is_dir
+        plan.actions.push(act)
+        return
+    }
+
+    if st.kind is .Symlink {
+        let current = std.sys.Fs.read_link(link)?
+        let leads_to = absolute(dir_name(link), current)
+        act.current = .Some(current.clone())
+        if current.starts_with("/") {
+            if same_content(link, src) { act.kind = .Reclaim } else { act.reason = .AbsoluteLink }
+        } else if leads_to == src {
+            act.kind = .Ok
+        } else if sources.any({ s => is_within(s, leads_to) }) {
+            // inside any package, so a file moved from home/ to an overlay reads as stale, not foreign
+            act.kind = .Relink
+        } else if same_content(link, src) {
+            act.kind = .Reclaim
+        } else {
+            act.reason = .ForeignLink
+        }
+        plan.actions.push(act)
+        return
+    }
+
+    if st.kind is .Dir && src_is_dir { return visit_children(mut plan, owners, sources, target_dir, rel)? }
+
+    act.adoptable = st.kind is .File && is_adoptable_source(src)
+    if act.adoptable && same_content(link, src) {
+        act.kind = .Reclaim
+    } else if st.kind is .Dir {
+        act.reason = .RealDir
+    }
+    plan.actions.push(act)
+}
+
+/// A regular file, or a relative link in the package that leads to one.
+priv fn is_adoptable_source(src: str) -> bool needs { std.sys.Fs } {
+    let relative_link = if link_target(src) is .Some(t) { !t.starts_with("/") } else { false }
+    let st = if relative_link { target_at(src) } else { entry_at(src) }
+    if st is .Some(s) { s.kind is .File } else { false }
+}
+
+priv struct Ancestor { path: str, current: str }
+
+/// The nearest symlinked directory above `path`, below `target_dir`.
+priv fn linked_ancestor(path: str, target_dir: str) -> Option<Ancestor> needs { std.sys.Fs } {
+    let dir = dir_name(path)
+    while dir != target_dir && dir.len() > 1 {
+        if link_target(dir) is .Some(current) { return .Some(Ancestor { path: dir.clone(), current: current.clone() }) }
+        dir = dir_name(dir)
+    }
+    .None
+}
+
+/// Reclaim removes a file on this answer, so an unreadable file is never "the same".
+priv fn same_content(a: str, b: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.read(a)? == std.sys.Fs.read(b)? } catch { std.sys.IoError { .. } => false }
+}

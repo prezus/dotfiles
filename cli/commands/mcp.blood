@@ -1,0 +1,200 @@
+/// `dotfiles mcp`: give Claude Code and Codex the remote MCP servers Pi has.
+///
+/// The manifest is Pi's tracked home/.pi/agent/mcp.json. This repo is public, so only a bare https URL
+/// is mirrored: an entry with headers, oauth, env or a command could carry a key into another client's
+/// config. Sign-in stays in each client, and clients are asked about one server by name, never read.
+namespace dotfiles
+
+@derive(Eq)
+pub struct McpServer { name: str, url: str }
+
+pub struct Refusal { name: str, reason: str }
+
+pub struct McpManifest { servers: Vec<McpServer>, refused: Vec<Refusal> }
+
+const MCP_SAFE_KEYS: [str; 7] = ["url", "description", "type", "enabled", "exposure", "toolExposure", "timeout"]
+
+pub fn parse_mcp(text: str) -> Option<McpManifest> {
+    let .Some(v) = json(text) else { return .None }
+    let .Some(all) = json_field(v, "mcpServers") else { return .None }
+    if !all.is_object() { return .None }
+    let out = McpManifest { servers: [], refused: [] }
+    for name in json_keys(all) {
+        let .Some(e) = json_field(all, name) else { return .None }
+        if !e.is_object() { return .None }
+        let extra = json_keys(e).filter { k => !MCP_SAFE_KEYS.any({ s => s == k }) }
+        let enabled = json_field(e, "enabled")
+        let bad_enabled = if enabled is .Some(x) { !x.is_bool() } else { false }
+        let url = json_text(e, "url")
+        let reason = if extra.len() > 0 {
+            "has ${joined(extra, ", ")} (only bare-URL servers are mirrored)"
+        } else if url.is_none() || bad_enabled {
+            "no url"
+        } else if enabled is .Some(x) && !(x.as_bool() ?? true) {
+            "disabled"
+        } else if !(url ?? "").starts_with("https://") {
+            "url is not https"
+        } else {
+            ""
+        }
+        if reason == "" {
+            out.servers.push(McpServer { name: name.clone(), url: url ?? "" })
+        } else {
+            out.refused.push(Refusal { name: name.clone(), reason })
+        }
+    }
+    .Some(out)
+}
+
+pub enum McpRead { Got { manifest: McpManifest }, Bad { why: str } }
+
+pub fn read_mcp(m: Machine) -> McpRead needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = m.in_home_dir(".pi/agent/mcp.json")
+    let .Some(text) = read_file(path)? else { return .Bad("$path missing (dotfiles stow)") }
+    if parse_mcp(text) is .Some(got) { .Got(got.clone()) } else { .Bad("$path is not valid MCP JSON") }
+}
+
+@derive(Copy, Eq)
+pub enum McpClient { Claude, Codex }
+
+pub fn McpClient.bin(c: McpClient) -> str { if c == .Claude { "claude" } else { "codex" } }
+
+pub fn McpClient.label(c: McpClient) -> str { if c == .Claude { "Claude Code" } else { "Codex" } }
+
+/// `signed_in` is `None` when the client does not say.
+pub enum McpState {
+    Missing,
+    OtherUrl { url: str },
+    Present { signed_in: Option<bool> },
+}
+
+/// The value after `label:` on its own line, as `claude mcp get` prints them.
+priv fn labelled(text: str, label: str) -> str {
+    for l in text.split("\n") {
+        let t = l.trim()
+        if t.starts_with("$label:") && t[label.len() + 1..].trim() != "" { return t[label.len() + 1..].trim() }
+    }
+    ""
+}
+
+pub fn mcp_state(c: McpClient, s: McpServer) -> McpState needs { Vars, std.sys.Fs, std.sys.Process } {
+    let url = ""
+    let signed_in: Option<bool> = .None
+    if c == .Claude {
+        let r = probe(["claude", "mcp", "get", s.name.clone()])
+        // a project or local entry of the same name is not ours
+        if !r.ok() || !labelled(r.stdout, "Scope").starts_with("User") { return .Missing }
+        url = labelled(r.stdout, "URL")
+        let status = std.text.lower(labelled(r.stdout, "Status"))
+        signed_in = if status.contains("connected") { .Some(true) } else if status.contains("auth") { .Some(false) } else { .None }
+    } else {
+        let r = probe(["codex", "mcp", "get", s.name.clone(), "--json"])
+        let transport = json_field(json(r.stdout) ?? .Null, "transport") ?? .Null
+        if !r.ok() || !transport.is_object() { return .Missing }
+        url = json_text(transport, "url") ?? ""
+        for x in json_items(json(probe(["codex", "mcp", "list", "--json"]).stdout) ?? .Null) {
+            if (json_text(x, "name") ?? "") != s.name { continue }
+            if json_text(x, "auth_status") is .Some(auth) { signed_in = .Some(auth != "not_logged_in") }
+            break
+        }
+    }
+    if url != s.url { .OtherUrl(url) } else { .Present(signed_in) }
+}
+
+/// A different URL under our name is replaced: the manifest is the source.
+priv fn mcp_add(c: McpClient, s: McpServer, replace: bool) -> bool needs { Screen } {
+    if c == .Claude {
+        if replace && Screen.run(["claude", "mcp", "remove", "--scope", "user", s.name.clone()], "", false) != 0 { return false }
+        return Screen.run(["claude", "mcp", "add", "--transport", "http", "--scope", "user", s.name.clone(), s.url.clone()], "", false) == 0
+    }
+    if replace && Screen.run(["codex", "mcp", "remove", s.name.clone()], "", false) != 0 { return false }
+    // starts the browser sign-in and waits for it
+    Screen.run(["codex", "mcp", "add", s.name.clone(), "--url", s.url.clone()], "", true) == 0
+}
+
+priv fn sign_in_hint(c: McpClient, s: McpServer) -> str {
+    if c == .Claude { "sign in from Claude Code: /mcp" } else { "codex mcp login ${s.name}" }
+}
+
+pub struct McpLine { ok: bool, text: str }
+
+/// One line per client and server.
+pub fn mcp_lines(servers: Vec<McpServer>) -> Vec<McpLine> needs { Vars, std.sys.Fs, std.sys.Process } {
+    let out: Vec<McpLine> = []
+    for c in [McpClient.Claude, McpClient.Codex] {
+        for s in servers {
+            let at = "${c.label()} · ${s.name}"
+            if !has_command(c.bin()) {
+                out.push(McpLine { ok: true, text: "$at — client not installed, skipped" })
+                continue
+            }
+            out.push(match mcp_state(c, s) {
+                .Missing => McpLine { ok: false, text: "$at — missing (dotfiles mcp install)" },
+                .OtherUrl(url) => McpLine { ok: false, text: "$at — points at $url, manifest says ${s.url} (dotfiles mcp install)" },
+                .Present(.Some(true)) => McpLine { ok: true, text: "$at — signed in" },
+                .Present(.Some(false)) => McpLine { ok: false, text: "$at — added, needs sign-in" },
+                .Present(.None) => McpLine { ok: true, text: "$at — added" },
+            })
+        }
+    }
+    out
+}
+
+priv fn mcp_install(servers: Vec<McpServer>) -> u8 needs { Vars, Screen, std.sys.Fs, std.sys.Process } {
+    let failed = false
+    for c in [McpClient.Claude, McpClient.Codex] {
+        if !has_command(c.bin()) {
+            info("${c.label()} not installed — skipped")
+            continue
+        }
+        for s in servers {
+            let at = "${c.label()} · ${s.name}"
+            let state = mcp_state(c, s)
+            if state is .Present(signed_in) {
+                if signed_in == .Some(false) {
+                    warning("$at — needs sign-in: ${sign_in_hint(c, s)}")
+                } else {
+                    success("$at — already set up")
+                }
+                continue
+            }
+            if !mcp_add(c, s, state is .OtherUrl(_)) {
+                failed = true
+                error("$at — add failed")
+                continue
+            }
+            success("$at — added (${s.url})")
+            if mcp_state(c, s) is .Present(signed_in) && signed_in != .Some(true) { info("  then ${sign_in_hint(c, s)}") }
+        }
+    }
+    if failed { 1 } else { 0 }
+}
+
+pub fn mcp(m: Machine, args: Vec<str>) -> u8 needs { Vars, Screen, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let sub = if args.len() > 0 { args[0].clone() } else { "status" }
+    if sub != "install" && sub != "status" {
+        error("usage: dotfiles mcp [install|status]  (got $sub)")
+        return 1
+    }
+    match read_mcp(m)? {
+        .Bad(why) => {
+            error(why)
+            1
+        },
+        .Got(got) => {
+            for r in got.refused { warning("${r.name} not mirrored — ${r.reason}") }
+            if got.servers.len() == 0 {
+                info("no servers to mirror")
+                return 0
+            }
+            if sub == "install" { return mcp_install(got.servers) }
+            let bad = false
+            for l in mcp_lines(got.servers) {
+                if l.ok { success(l.text) } else { warning(l.text) }
+                if !l.ok { bad = true }
+            }
+            info("Pi reads the manifest directly through stow: pi mcp list")
+            if bad { 1 } else { 0 }
+        },
+    }
+}

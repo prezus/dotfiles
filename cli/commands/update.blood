@@ -1,0 +1,184 @@
+/// `dotfiles update`: pull the repos, then update every package source. The choice is made once, up front.
+namespace dotfiles
+
+pub struct UpdateTask {
+    id: str,
+    title: str,
+    description: str,
+    by_default: bool = true,
+}
+
+pub fn update_tasks(m: Machine) -> Vec<UpdateTask> {
+    let mac = m.is_darwin()
+    [
+        UpdateTask { id: "repos", title: "Repos", description: "git pull dotfiles + skills" },
+        UpdateTask {
+            id: "packages",
+            title: if mac { "Homebrew" } else { "pacman" },
+            description: if mac { "brew update && brew upgrade" } else { "yay -Syu (repos + AUR)" },
+        },
+        UpdateTask { id: "extras", title: "Language tools", description: "mise, rustup, cargo, go, bun, fisher, pwsh modules" },
+        UpdateTask { id: "stow", title: "Re-stow", description: "re-symlink home/ → $$HOME" },
+        UpdateTask { id: "pi", title: "Pi plugins", description: "review and advance tracked plugin pins", by_default: false },
+    ]
+}
+
+/// The tasks `args` name, in their usual order.
+pub fn selected_tasks(m: Machine, args: Vec<str>) -> Vec<str> {
+    let only: Option<Vec<str>> = .None
+    for a in args {
+        if only.is_none() && a.starts_with("--only=") { only = .Some(a[7..].clone().split(",").map { s => s.trim() }) }
+    }
+    let out: Vec<str> = []
+    for t in update_tasks(m) {
+        let wanted = if only is .Some(ids) { ids.contains(t.id) } else { t.by_default || args.contains("--all") }
+        if wanted { out.push(t.id.clone()) }
+    }
+    out
+}
+
+/// Sources `brew upgrade` does not touch. Tries all of them and names every failure.
+priv fn update_extras(m: Machine) -> StepOutcome needs { Vars, Screen, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let failed: Vec<str> = []
+    // mise pins `latest` when it installs, so without this its tools never move
+    if has_command("mise") {
+        info("mise upgrade...")
+        if Screen.run(["mise", "upgrade"], "", false) != 0 { failed.push("mise") }
+    }
+    if has_command("rustup") {
+        info("rustup update...")
+        if Screen.run(["rustup", "update"], "", false) != 0 { failed.push("rustup") }
+    }
+    if has_command("cargo-install-update") {
+        info("cargo install-update -a...")
+        if Screen.run(["cargo", "install-update", "-a"], "", false) != 0 { failed.push("cargo") }
+    }
+    if has_command("go") {
+        let tools: Vec<str> = []
+        for l in listed(read_file(m.package_file("bundle"))? ?? "") {
+            if parse_entry(l) is .Some(e) && e.kind == "go" { tools.push(e.name.clone()) }
+        }
+        if tools.len() > 0 { info("updating ${tools.len()} go tool(s)...") }
+        for t in tools { if Screen.run(["go", "install", "$t@latest"], "", false) != 0 { failed.push("go:$t") } }
+    }
+    if !ensure_bun(m) {
+        failed.push("bun")
+    } else {
+        info("bun update -g...")
+        if Screen.run(["bun", "update", "-g"], "", false) != 0 { failed.push("bun") }
+    }
+    if m.is_darwin() && has_command("pwsh") {
+        let modules = simple_list(read_file(m.package_file("pwsh.txt"))? ?? "")
+        if modules.len() > 0 {
+            info("updating ${modules.len()} PowerShell module(s)...")
+            if Screen.run(pwsh_update(modules), "", false) != 0 {
+                // the old version may be the only one that works, so don't prune
+                failed.push("pwsh")
+            } else if Screen.run(pwsh_prune(), "", false) != 0 {
+                failed.push("pwsh-prune")
+            }
+        }
+    }
+    if has_command("fish") && probe(["fish", "-c", "type -q fisher"]).ok() {
+        if Screen.run(["fish", "-c", "fisher update"], "", false) == 0 {
+            success("fisher plugins updated")
+        } else {
+            failed.push("fisher")
+        }
+    }
+    if failed.len() == 0 { return StepOutcome { ok: true } }
+    StepOutcome { ok: false, detail: "failed: ${joined(failed, ", ")}" }
+}
+
+priv fn update_packages(m: Machine) -> StepOutcome needs { Vars, Screen, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError } {
+    // yay covers repos and AUR in one go and escalates itself; under sudo it refuses to run
+    if !m.is_darwin() { return outcome(Screen.run(["yay", "-Syu"], "", true)) }
+    info("checking tap remotes...")
+    let gone = check_taps(m)?.filter { t => t.state == .Gone }
+    if gone.len() > 0 {
+        for t in gone {
+            warning("tap ${t.name} is gone (${t.remote}): ${t.detail}")
+            for l in tap_remedy(t) { info("  $l") }
+        }
+        return StepOutcome { ok: false, detail: "unreachable tap(s): ${joined(gone.map { t => t.name.clone() }, ", ")} — brew update skipped" }
+    }
+    let updated = Screen.run(["brew", "update"], "", false)
+    // a cask upgrade can ask for a password
+    let upgraded = Screen.run(["brew", "upgrade"], "", true)
+    StepOutcome { ok: updated == 0 && upgraded == 0 }
+}
+
+priv fn head_of(repo: str) -> str needs { Vars, std.sys.Fs, std.sys.Process } {
+    probe(["git", "-C", repo.clone(), "rev-parse", "HEAD"]).stdout.trim()
+}
+
+/// Whether a changed file belongs to this CLI, so what is running is no longer what is on disk.
+pub fn is_cli_source(path: str) -> bool {
+    path.starts_with("cli/") || path.starts_with("src/") || path == "dotfiles" || path == "bun.lock" || path == "package.json"
+}
+
+priv fn pull_repos(m: Machine, mut self_changed: bool) -> StepOutcome needs { Vars, Screen, std.sys.Fs, std.sys.Process } {
+    let failed: Vec<str> = []
+    let before = head_of(m.root)
+    if Screen.run(["git", "-C", m.root.clone(), "pull", "--ff-only"], "", false) == 0 {
+        success("dotfiles updated")
+    } else {
+        failed.push("dotfiles pull")
+        warning("dotfiles pull skipped/failed")
+    }
+    let after = head_of(m.root)
+    if is_directory(std.path.join(m.skills_repo, ".git")) {
+        if Screen.run(["git", "-C", m.skills_repo.clone(), "pull", "--ff-only"], "", false) == 0 {
+            success("skills repo updated")
+        } else {
+            failed.push("skills pull")
+            warning("skills pull skipped/failed")
+        }
+    }
+    if before != after && before != "" && after != "" {
+        let changed = probe(["git", "-C", m.root.clone(), "diff", "--name-only", before, after]).stdout
+        self_changed = changed.split("\n").any({ f => is_cli_source(f) })
+    }
+    StepOutcome { ok: failed.len() == 0, detail: if failed.len() > 0 { "failed: ${joined(failed, ", ")}" } else { "" } }
+}
+
+pub fn update(m: Machine, args: Vec<str>, look: Look) -> u8 needs { Vars, Screen, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } {
+    run_update(m, selected_tasks(m, args), args.contains("--all"), look)
+}
+
+pub fn run_update(m: Machine, ids: Vec<str>, all: bool, look: Look) -> u8 needs { Vars, Screen, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } {
+    if ids.len() == 0 {
+        info("nothing selected")
+        return 0
+    }
+    header("Updating")
+    let steps: Vec<Step> = []
+    for id in ids {
+        steps.push(Step {
+            id: id.clone(),
+            title: match id {
+                "repos" => "Pull repos",
+                "packages" => if m.is_darwin() { "Homebrew packages" } else { "pacman packages" },
+                "extras" => "Language tools",
+                "stow" => "Re-stow",
+                _ => "Pi plugins",
+            },
+        })
+    }
+    let self_changed = false
+    let r = run_steps(steps, false) { id =>
+        try {
+            match id {
+                "repos" => pull_repos(m, mut self_changed),
+                "packages" => update_packages(m)?,
+                "extras" => update_extras(m)?,
+                "stow" => outcome(stow(m, [])?),
+                _ => outcome(pi(m, if all { ["update", "--all"] } else { ["update"] }, look)?),
+            }
+        } catch { e => StepOutcome { ok: false, detail: "$e" } }
+    }
+    if self_changed { warning("The pull changed the CLI's own source — re-run `dotfiles update` to use it.") }
+    let bad = r.incomplete.len()
+    header(if bad == 0 { "Up to date ✨" } else { "$bad step(s) incomplete" })
+    if bad == 0 { 0 } else { 1 }
+}

@@ -1,0 +1,153 @@
+/// Which machine this is, and every path the CLI touches. The only file that inspects the OS or
+/// joins a path onto $HOME, the repo or the skills repo by platform.
+namespace dotfiles
+
+@derive(Copy, Eq)
+pub enum Platform { Darwin, Linux }
+
+pub fn Platform.name(p: Platform) -> str {
+    match p {
+        .Darwin => "darwin",
+        .Linux => "linux",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum Distro { Macos, Omarchy, Cachyos, Arch, Other }
+
+pub struct Machine {
+    platform: Platform,
+    distro: Distro,
+    home: str,
+    /// The dotfiles checkout.
+    root: str,
+    skills_repo: str,
+    skills_src: str,
+    omarchy_path: str,
+}
+
+/// Values in os-release may be bare or quoted.
+priv fn os_release_field(text: str, key: str) -> Option<str> {
+    for line in text.lines() {
+        if !line.starts_with("$key=") { continue }
+        return .Some(unquote(line[key.len() + 1..].trim()))
+    }
+    .None
+}
+
+/// Drops one pair of matching double or single quotes.
+pub fn unquote(s: str) -> str {
+    let n = s.len()
+    if n >= 2 && ((s.starts_with("\"") && s.ends_with("\"")) || (s.starts_with("'") && s.ends_with("'"))) {
+        return s[1..n - 1].clone()
+    }
+    s.clone()
+}
+
+pub fn distro_of(os_release: str) -> Distro {
+    let id = os_release_field(os_release, "ID") ?? ""
+    if id == "omarchy" { return .Omarchy }
+    if id == "cachyos" { return .Cachyos }
+    let like = os_release_field(os_release, "ID_LIKE") ?? ""
+    if id == "arch" || words(like).contains("arch") { return .Arch }
+    .Other
+}
+
+/// `root` is the checkout the bash shim ran from; $DOTFILES_DIR overrides it.
+pub fn Machine.detect(root: str) -> Machine needs { Vars, std.sys.Fs } fails { std.sys.IoError } {
+    let platform: Platform = if std.os.target() is .MacOs { .Darwin } else { .Linux }
+    let distro: Distro = if platform == .Darwin {
+        .Macos
+    } else {
+        distro_of(read_file("/etc/os-release")? ?? "")
+    }
+    let home = Vars.get("HOME") ?? ""
+    let named = Vars.get("DOTFILES_DIR") ?? ""
+    let repo = if named == "" { root.clone() } else { named }
+    let skills_repo = Vars.get("SKILLS_REPO") ?? std.path.join(home, "Projects/skills")
+    let skills_src = Vars.get("SKILLS_SRC") ?? std.path.join(skills_repo, "skills")
+    Machine {
+        platform,
+        distro,
+        root: absolute(std.sys.Fs.resolve(".")?, repo),
+        omarchy_path: Vars.get("OMARCHY_PATH") ?? "/usr/share/omarchy",
+        home,
+        skills_repo,
+        skills_src,
+    }
+}
+
+pub fn Machine.is_darwin(m: Machine) -> bool { m.platform == .Darwin }
+
+pub fn Machine.in_home(m: Machine, rel: str) -> str { std.path.join(m.home, rel) }
+
+pub fn Machine.in_repo(m: Machine, rel: str) -> str { std.path.join(m.root, rel) }
+
+/// `rel` in the shared stow tree of the repo, not in $HOME.
+pub fn Machine.in_home_dir(m: Machine, rel: str) -> str { std.path.join(m.in_repo("home"), rel) }
+
+pub fn Machine.package_file(m: Machine, name: str) -> str { std.path.join(m.in_repo("packages"), name) }
+
+/// Overlays first: they must unfold links from the old single-package layout before a restow can
+/// merge shared and platform files. On Linux a distro overlay lies over home-linux; plain Arch has none.
+pub fn Machine.stow_packages(m: Machine) -> Vec<str> {
+    match m.distro {
+        .Macos => ["home-darwin", "home"],
+        .Omarchy => ["home-omarchy", "home-linux", "home"],
+        .Cachyos => ["home-cachyos", "home-linux", "home"],
+        .Arch | .Other => ["home-linux", "home"],
+    }
+}
+
+/// The stow source directories: the shared one, then the overlays.
+pub fn Machine.home_dirs(m: Machine) -> Vec<str> {
+    let out: Vec<str> = [m.in_repo("home")]
+    for p in m.stow_packages() {
+        if p != "home" { out.push(m.in_repo(p)) }
+    }
+    out
+}
+
+/// Prefix of this distro's own manifests (omarchy.txt, cachyos-aur.txt); `None` on plain Arch.
+pub fn Machine.distro_id(m: Machine) -> Option<str> {
+    match m.distro {
+        .Omarchy => .Some("omarchy"),
+        .Cachyos => .Some("cachyos"),
+        .Macos | .Arch | .Other => .None,
+    }
+}
+
+/// espup's install root. Its subdirectories carry versions and move on `espup update`, so callers glob.
+pub fn Machine.esp_root(m: Machine) -> str { m.in_home(".rustup/toolchains/esp") }
+
+/// 2BUA8C4S2C is 1Password's team id, identical on every macOS install.
+pub fn Machine.op_agent_sock(m: Machine) -> str {
+    if m.is_darwin() {
+        m.in_home("Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock")
+    } else {
+        m.in_home(".1password/agent.sock")
+    }
+}
+
+/// Tools fish ships no completions for. Each supports `<tool> completion fish`. orb/orbctl are OrbStack's.
+pub fn Machine.completion_tools(m: Machine) -> Vec<str> {
+    if m.is_darwin() { ["docker", "kubectl", "orb", "orbctl"] } else { ["docker", "kubectl"] }
+}
+
+pub fn Machine.agents_skills(m: Machine) -> str { m.in_home(".agents/skills") }
+
+pub fn Machine.claude_skills(m: Machine) -> str { m.in_home(".claude/skills") }
+
+pub fn Machine.pi_skills(m: Machine) -> str { m.in_home(".pi/agent/skills") }
+
+/// PCI vendor IDs of the GPUs present ("0x1002" AMD, "0x8086" Intel, "0x10de" NVIDIA).
+pub fn gpu_vendors() -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for entry in std.sys.Fs.list("/sys/class/drm") ?? [] {
+        if !entry.name.starts_with("card") || !is_digits(entry.name[4..]) { continue }
+        // virtual cards (simpledrm) have no PCI vendor
+        let vendor = (std.sys.Fs.read_text("/sys/class/drm/${entry.name}/device/vendor") ?? "").trim()
+        if vendor != "" && !out.contains(vendor) { out.push(vendor) }
+    }
+    out
+}

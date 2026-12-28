@@ -1,0 +1,185 @@
+/// The two package managers behind one shape: Homebrew on macOS, pacman and yay on Arch.
+///
+/// Entries are directive lines (`brew "x"`, `pacman "x"`, `aur "x"`). The Arch manifests hold bare
+/// names; the directive exists only here.
+namespace dotfiles
+
+pub struct StepOutcome { ok: bool, detail: str = "" }
+
+pub struct Entry { kind: str, name: str }
+
+const ENTRY_KINDS: [str; 9] = ["brew", "cask", "tap", "go", "cargo", "vscode", "mas", "pacman", "aur"]
+
+/// Reads `kind "name"`, with or without `, options` after it. Anything else is not an entry.
+pub fn parse_entry(line: str) -> Option<Entry> {
+    let l = line.trim()
+    let open = l.find("\"") ?? 0
+    if open == 0 { return .None }
+    let close = l.find_from("\"", open + 1) ?? 0
+    if close <= open + 1 { return .None }
+    let kind = l[..open].trim()
+    let rest = l[close + 1..].trim()
+    let spaced = l.byte(open - 1) == ' ' || l.byte(open - 1) == '\t'
+    if !spaced || !ENTRY_KINDS.any({ k => k == kind }) || (rest != "" && !rest.starts_with(",")) { return .None }
+    .Some(Entry { kind, name: l[open + 1..close].clone() })
+}
+
+const BREW_KINDS: [str; 5] = ["brew", "cask", "tap", "go", "cargo"]
+
+/// Drops trailing options (`, trusted: true`), so changed flags are not reported as drift.
+priv fn without_options(line: str) -> str { line[..line.find(",") ?? line.len()].clone() }
+
+pub fn normalize_bundle(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        if !BREW_KINDS.any({ k => line.starts_with("$k ") }) { continue }
+        add_new(mut out, without_options(line))
+    }
+    out.sort()
+    out
+}
+
+/// Bare names to directives, without blank lines and comments.
+pub fn name_list(text: str, kind: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in listed(text) { add_new(mut out, "$kind \"$name\"") }
+    out.sort()
+    out
+}
+
+/// Lines that are neither blank nor comments, trimmed.
+pub fn listed(text: str) -> Vec<str> { filled_lines(text).filter { l => !l.starts_with("#") } }
+
+pub fn add_new(mut out: Vec<str>, line: str) { if !out.contains(line) { out.push(line.clone()) } }
+
+/// This machine's manifests: the shared ones plus its distro's.
+pub fn native_manifests(m: Machine) -> Vec<str> {
+    if m.is_darwin() { return ["bundle"] }
+    if m.distro_id() is .Some(id) { ["arch.txt", "$id.txt"] } else { ["arch.txt"] }
+}
+
+pub fn aur_manifests(m: Machine) -> Vec<str> {
+    if m.is_darwin() { return [] }
+    if m.distro_id() is .Some(id) { ["aur.txt", "$id-aur.txt"] } else { ["aur.txt"] }
+}
+
+pub fn manifests(m: Machine) -> Vec<str> {
+    let out = native_manifests(m)
+    for a in aur_manifests(m) { out.push(a.clone()) }
+    out
+}
+
+pub fn manager_label(m: Machine) -> str { if m.is_darwin() { "Homebrew" } else { "pacman" } }
+
+pub fn ignore_file(m: Machine) -> str { m.package_file(if m.is_darwin() { "bundle.ignore" } else { "arch.ignore" }) }
+
+pub fn install_hint(m: Machine, tool: str) -> str {
+    if m.is_darwin() { "brew install $tool" } else { "sudo pacman -S $tool" }
+}
+
+pub fn declared_packages(m: Machine) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    if m.is_darwin() { return normalize_bundle(read_file(m.package_file("bundle"))? ?? "") }
+    let out: Vec<str> = []
+    for f in native_manifests(m) { for l in name_list(read_file(m.package_file(f))? ?? "", "pacman") { add_new(mut out, l) } }
+    for f in aur_manifests(m) { for l in name_list(read_file(m.package_file(f))? ?? "", "aur") { add_new(mut out, l) } }
+    out
+}
+
+/// Explicitly installed packages. Homebrew dumps to a private file, never over packages/bundle,
+/// which carries hand edits.
+pub fn installed_packages(m: Machine) -> Vec<str> needs { Vars, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if !m.is_darwin() {
+        let out: Vec<str> = []
+        for q in [("-Qqen", "pacman"), ("-Qqem", "aur")] {
+            let r = probe(["pacman", q.0.clone()])
+            if r.ok() { for l in name_list(r.stdout, q.1) { add_new(mut out, l) } }
+        }
+        return out
+    }
+    let tmp = std.path.join(Vars.get("TMPDIR") ?? "/tmp", "dotfiles-bundle-dump-")
+    let .Some(dir) = make_private_dir(tmp) else { return [] }
+    defer std.sys.Fs.remove_tree(dir) ?? ()
+    let file = "$dir/Brewfile"
+    if !probe(["brew", "bundle", "dump", "--file=$file", "--force"]).ok() { return [] }
+    normalize_bundle(read_file(file)? ?? "")
+}
+
+/// What the OS itself brought, which a manifest must not claim. Empty for Homebrew, which cannot see
+/// macOS's base system. pacman manages everything, so without this "undeclared" means the whole OS.
+pub fn baseline_packages(m: Machine) -> Vec<str> needs { Vars, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if m.is_darwin() { return [] }
+    let out: Vec<str> = []
+    let records: Vec<str> = match m.distro {
+        .Omarchy => ["${m.omarchy_path}/install/omarchy-base.packages", "${m.omarchy_path}/install/omarchy-other.packages"],
+        .Cachyos => [m.package_file("cachyos.baseline")],
+        .Macos | .Arch | .Other => [],
+    }
+    for f in records { for l in name_list(read_file(f)? ?? "", "pacman") { add_new(mut out, l) } }
+    if out.len() > 0 { return out }
+    let groups = probe(["pacman", "-Qqg", "base", "base-devel"])
+    if groups.ok() { return name_list(groups.stdout, "pacman") }
+    out
+}
+
+priv fn append_lines(path: str, lines: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if lines.len() == 0 { return }
+    let now = read_file(path)? ?? ""
+    let gap = if now == "" || now.ends_with("\n") { "" } else { "\n" }
+    write_file(path, "$now$gap${joined(lines, "\n")}\n")?
+}
+
+pub fn append_ignored(m: Machine, lines: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    append_lines(ignore_file(m), lines)?
+}
+
+/// Adds entries to packages/bundle, or to arch.txt and aur.txt.
+pub fn declare_packages(m: Machine, lines: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if m.is_darwin() { return append_lines(m.package_file("bundle"), lines)? }
+    let native: Vec<str> = []
+    let aur: Vec<str> = []
+    for l in lines {
+        let .Some(e) = parse_entry(l) else { continue }
+        if e.kind == "aur" { aur.push(e.name.clone()) } else { native.push(e.name.clone()) }
+    }
+    append_lines(m.package_file("arch.txt"), native)?
+    append_lines(m.package_file("aur.txt"), aur)?
+}
+
+pub fn undeclare_packages(m: Machine, lines: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if lines.len() == 0 { return }
+    let drop: Vec<str> = []
+    for l in lines {
+        if m.is_darwin() { drop.push(l.trim()) } else if parse_entry(l) is .Some(e) { drop.push(e.name.clone()) }
+    }
+    for f in manifests(m) {
+        let path = m.package_file(f)
+        let .Some(text) = read_file(path)? else { continue }
+        let kept: Vec<str> = []
+        for l in text.split("\n") {
+            let id = if m.is_darwin() { without_options(l.trim()) } else { l.trim() }
+            if !drop.contains(id) { kept.push(l.clone()) }
+        }
+        write_file(path, joined(kept, "\n"))?
+    }
+}
+
+pub fn install_command(line: str) -> Option<Vec<str>> {
+    let .Some(e) = parse_entry(line) else { return .None }
+    .Some(match e.kind {
+        "tap" => ["brew", "tap", e.name.clone()],
+        "cask" => ["brew", "install", "--cask", e.name.clone()],
+        "aur" => ["yay", "-S", "--needed", "--noconfirm", e.name.clone()],
+        "pacman" => ["sudo", "pacman", "-S", "--needed", "--noconfirm", e.name.clone()],
+        _ => ["brew", "install", e.name.clone()],
+    })
+}
+
+pub fn uninstall_command(line: str) -> Option<Vec<str>> {
+    let .Some(e) = parse_entry(line) else { return .None }
+    .Some(match e.kind {
+        "tap" => ["brew", "untap", e.name.clone()],
+        "cask" => ["brew", "uninstall", "--cask", e.name.clone()],
+        "aur" | "pacman" => ["sudo", "pacman", "-Rns", "--noconfirm", e.name.clone()],
+        _ => ["brew", "uninstall", e.name.clone()],
+    })
+}

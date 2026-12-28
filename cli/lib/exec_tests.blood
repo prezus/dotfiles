@@ -1,0 +1,39 @@
+namespace dotfiles
+
+test "a child sees amended variables, and its exit code is data" {
+    provide { std.sys.Host, Vars.Live([("PATH", "/usr/bin:/bin")]) } {
+        Vars.set("GREETING", "hi")
+        let r = probe(["sh", "-c", "echo $$GREETING; echo no >&2; exit 3"])
+        assert r.stdout == "hi\n"
+        assert r.stderr == "no\n"
+        assert r.code == 3
+    }
+}
+
+test "a missing program answers 127" {
+    provide { std.sys.Host, Vars.Live([("PATH", "/usr/bin:/bin")]) } {
+        assert probe(["no-such-program-here"]).code == 127
+    }
+}
+
+test "prepend moves an entry to the front once" {
+    provide { Vars.Live([("PATH", "/a:/b")]) } {
+        Vars.prepend("PATH", "/b")
+        assert (Vars.get("PATH") ?? "") == "/b:/a"
+    }
+}
+
+test "a captured child reads end of file, never the keyboard" {
+    provide { std.sys.Host, Vars.Live([("PATH", "/usr/bin:/bin")]) } {
+        assert probe(["sh", "-c", "if read x; then echo got; else echo eof; fi"]).stdout == "eof\n"
+    }
+}
+
+test "brew shellenv output amends the variables" {
+    provide { Vars.Live([("PATH", "/usr/bin")]) } {
+        absorb_shellenv("export HOMEBREW_PREFIX=\"/opt/homebrew\";\nexport PATH=\"/opt/homebrew/bin$${PATH+:$$PATH}\";\neval \"x\"\nexport INFO='/i:$${NOPE:-d}';")
+        assert (Vars.get("HOMEBREW_PREFIX") ?? "") == "/opt/homebrew"
+        assert (Vars.get("PATH") ?? "") == "/opt/homebrew/bin:/usr/bin"
+        assert (Vars.get("INFO") ?? "") == "/i:d"
+    }
+}

@@ -1,0 +1,35 @@
+/// `dotfiles unquarantine` and `dotfiles resolver`: opt-in macOS changes. init and stow never run them.
+/// The bash installers in bin/ do the work.
+namespace dotfiles
+
+/// `Some` when `args` is exactly one of the three actions.
+priv fn one_action(args: Vec<str>) -> Option<str> {
+    if args.len() != 1 { return .None }
+    let a = args[0].clone()
+    if a == "install" || a == "uninstall" || a == "status" { .Some(a) } else { .None }
+}
+
+pub fn unquarantine(m: Machine, args: Vec<str>) -> u8 needs { Screen } {
+    if !m.is_darwin() {
+        error("unquarantine requires macOS 13+")
+        return 1
+    }
+    let .Some(action) = one_action(args) else {
+        error("Usage: dotfiles unquarantine install | uninstall | status")
+        return 2
+    }
+    Screen.run(["/bin/bash", m.in_repo("bin/unquarantine-install"), action], "", false)
+}
+
+pub fn resolver(m: Machine, args: Vec<str>) -> u8 needs { Screen } {
+    if !m.is_darwin() {
+        error("resolver requires macOS")
+        return 1
+    }
+    let .Some(action) = one_action(args) else {
+        error("Usage: dotfiles resolver install | uninstall | status")
+        return 2
+    }
+    // install and uninstall run sudo, which reads the password from the real terminal
+    Screen.run(["/bin/bash", m.in_repo("bin/resolver-install"), action.clone()], "", action != "status")
+}

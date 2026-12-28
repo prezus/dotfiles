@@ -1,0 +1,85 @@
+/// `dotfiles init`: wire a machine from zero. The order matters:
+/// - rust before packages on macOS, whose bundle may hold `cargo` entries. On Linux packages come first,
+///   because they also bring stow.
+/// - lang-tools before rust-esp, because espup is one of its crates.
+/// - mise after stow, because its config must be in place.
+/// - skills last, except for Omarchy's include, which names a file stow places.
+namespace dotfiles
+
+pub fn init_steps(m: Machine) -> Vec<Step> {
+    let out: Vec<Step> = if m.is_darwin() {
+        [
+            Step { id: "homebrew", title: "Homebrew", needed: true },
+            Step { id: "rust", title: "Rust (rustup)" },
+            Step { id: "packages", title: "Packages", needed: true },
+        ]
+    } else {
+        [Step { id: "pacman", title: "Packages (pacman + yay)", needed: true }, Step { id: "rust", title: "Rust (rustup)" }]
+    }
+    for s in [
+        Step { id: "lang-tools", title: "Language tools (cargo/go/pwsh)" },
+        Step { id: "rust-esp", title: "Rust (ESP)" },
+        Step { id: "bun", title: "Bun globals" },
+        Step { id: "plannotator", title: "Plannotator" },
+        Step { id: "stow", title: "Stow dotfiles", needed: true },
+        Step { id: "git-hooks", title: "Repo secret-scan hooks" },
+        Step { id: "mise", title: "mise toolchains" },
+        Step { id: "pi", title: "Pi plugins" },
+        Step { id: "mcp", title: "MCP servers (Claude Code, Codex)" },
+        Step { id: "ssh", title: "SSH config" },
+        Step { id: "fish", title: "Fish shell" },
+        Step { id: "skills", title: "Skills" },
+    ] { out.push(s.clone()) }
+    if !m.is_darwin() { out.push(Step { id: "omarchy-includes", title: "Omarchy terminal includes" }) }
+    out
+}
+
+pub const HOOKS_PATH: str = ".githooks"
+
+/// Git never runs hooks from a fresh clone, so each clone opts in, locally and never globally.
+pub fn wire_hooks(m: Machine) -> bool needs { Vars, std.sys.Fs, std.sys.Process } {
+    probe(["git", "-C", m.root.clone(), "config", "--local", "core.hooksPath", HOOKS_PATH]).ok()
+}
+
+priv fn init_step(m: Machine, look: Look, id: str) -> StepOutcome needs { Vars, Screen, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError } {
+    match id {
+        "homebrew" => StepOutcome { ok: ensure_homebrew() },
+        "pacman" => outcome(pacman(m)?),
+        "packages" => install_packages(m)?,
+        "rust" => {
+            let ok = install_rustup(m)? && apply_rust_list(m)?
+            StepOutcome { ok, detail: if ok { "" } else { "rust setup incomplete" } }
+        },
+        "lang-tools" => lang_tools(m)?,
+        "rust-esp" => {
+            let ok = install_rust_esp(m)?
+            StepOutcome { ok, detail: if ok { "" } else { "ESP toolchain incomplete" } }
+        },
+        "bun" => outcome(bun_globals(m)?),
+        "plannotator" => outcome(plannotator(m)),
+        "stow" => outcome(stow(m, [])?),
+        "git-hooks" => StepOutcome { ok: wire_hooks(m) },
+        "mise" => outcome(Screen.run(["mise", "install"], "", false)),
+        "pi" => outcome(pi(m, ["install"], look)?),
+        "mcp" => outcome(mcp(m, ["install"])?),
+        "ssh" => outcome(ssh(m)?),
+        "fish" => outcome(fish(m)?),
+        "skills" => outcome(skills(m, ["install"])?),
+        _ => outcome(omarchy_includes(m)?),
+    }
+}
+
+pub fn init(m: Machine, look: Look) -> u8 needs { Vars, Screen, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Signals, std.tasks.Tasks } {
+    header("Initializing dotfiles")
+    let r = run_steps(init_steps(m), true) { id =>
+        try { init_step(m, look, id)? } catch { e => StepOutcome { ok: false, detail: "$e" } }
+    }
+    if r.stopped_at is .Some(title) {
+        error("init stopped at required step: $title")
+        if r.skipped.len() > 0 { warning("${r.skipped.len()} later step(s) not run: ${joined(r.skipped, ", ")}") }
+        return 1
+    }
+    if r.incomplete.len() > 0 { warning("${r.incomplete.len()} step(s) incomplete: ${joined(r.incomplete, ", ")}") }
+    header("Done 🎉  (restart your shell)")
+    0
+}

@@ -13,6 +13,10 @@ everywhere instantly because agents read through the symlinks.
 
 ## Prerequisites
 
+- A C linker for the CLI's build: the Xcode Command Line Tools on macOS, Clang 16+ on Linux
+  (`./dotfiles` installs it with pacman). Without one, the TypeScript CLI in `src/` runs instead
+  of the Blood one in `cli/`. The compiler itself is pinned and installed by `./dotfiles`; upgrading it is
+  described in AGENTS.md → NOTES.
 - `git`, `stow`, `node`/`npx` — via Homebrew (`packages/bundle`) on macOS, or pacman
   (`packages/arch.txt`) on Linux, where `dotfiles pacman` bootstraps them
 - [prezus/skills](https://github.com/prezus/skills) cloned to `~/Projects/skills`
@@ -62,7 +66,8 @@ Idempotent; safe to re-run. Must:
 
 > **INVARIANT — `install` never removes an entry it did not create.** The only `unlink` is
 > of a symlink that points into `$SKILLS_SRC` at a skill that no longer exists. This is
-> covered by `src/lib/skills-layout.test.ts`, against a real foreign provider on disk.
+> covered by `cli/commands/commands_tests.blood` and `src/lib/skills-layout.test.ts`, against a real
+> foreign provider on disk.
 >
 > The earlier version of this spec said to back up a real directory and replace it with a
 > symlink. On Omarchy that silently removed the `omarchy` and `diagnose-crash` skills from

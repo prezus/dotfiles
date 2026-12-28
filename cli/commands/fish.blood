@@ -1,0 +1,82 @@
+/// `dotfiles fish`: fish as the login shell, its plugins, and completions for tools that ship none.
+namespace dotfiles
+
+/// The login shell as the system records it, not `$$SHELL`: that is the shell of the session we were
+/// started from, and chsh only changes sessions started after it.
+pub fn login_shell(m: Machine) -> Option<str> needs { Vars, std.sys.Fs, std.sys.Process } {
+    let user = probe(["/usr/bin/id", "-un"]).stdout.trim()
+    let r = if m.is_darwin() {
+        probe(["/usr/bin/dscl", ".", "-read", "/Users/$user", "UserShell"])
+    } else {
+        probe(["getent", "passwd", user])
+    }
+    let found: Option<str> = if !r.ok() { .None } else if m.is_darwin() { dscl_shell(r.stdout) } else { passwd_shell(r.stdout) }
+    if found.is_some() { found } else { Vars.get("SHELL") }
+}
+
+pub fn dscl_shell(output: str) -> Option<str> {
+    for l in output.split("\n") {
+        let w = words(l)
+        if l.starts_with("UserShell:") && w.len() == 2 { return .Some(w[1].clone()) }
+    }
+    .None
+}
+
+/// The seventh field. A wrong index would quietly give the home directory.
+pub fn passwd_shell(output: str) -> Option<str> {
+    let lines = filled_lines(output)
+    if lines.len() == 0 { return .None }
+    let fields = lines[0].split(":")
+    if fields.len() < 7 || fields[6].trim() == "" { return .None }
+    .Some(fields[6].trim())
+}
+
+/// Written into the repo's stow source, which stow links out. Machine-made, so gitignored.
+pub fn generate_completions(m: Machine) -> u64 needs { Vars, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let made: u64 = 0
+    for tool in m.completion_tools() {
+        if !has_command(tool) { continue }
+        let r = probe([tool.clone(), "completion", "fish"])
+        if !r.ok() || r.stdout.trim() == "" { continue }
+        write_file(m.in_home_dir(".config/fish/completions/$tool.fish"), r.stdout)?
+        made += 1
+    }
+    made
+}
+
+pub fn fish(m: Machine) -> u8
+    needs { Vars, Screen, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(path) = which("fish") else {
+        error("fish not installed")
+        return 1
+    }
+    if !filled_lines(read_file("/etc/shells")? ?? "").contains(path) {
+        info("Adding fish to /etc/shells (sudo)...")
+        let _ = Screen.run(["/bin/bash", "-c", "echo \"$path\" | sudo tee -a /etc/shells >/dev/null"], "", true)
+    }
+
+    let current = login_shell(m)
+    let session = Vars.get("SHELL") ?? "undefined"
+    if (current ?? "") != path {
+        // Never change the login shell on an unattended run just because nobody said no.
+        if !std.sys.Stdio.is_tty(0) {
+            info("login shell is ${current ?? "unknown"} — run interactively to switch to fish")
+        } else if Screen.confirm("Set fish as your default shell?", true) {
+            if Screen.run(["chsh", "-s", path], "", true) == 0 {
+                success("Default shell → fish (log out/in to apply)")
+            } else {
+                warning("chsh failed")
+            }
+        }
+    } else if session != path {
+        success("fish is already the login shell — this session predates the change ($session)")
+    } else {
+        success("fish is already the default shell")
+    }
+
+    info("Installing fish plugins via fisher...")
+    let r = probe(["fish", "-c", "type -q fisher; or curl -sL https://raw.githubusercontent.com/jorgebucaran/fisher/main/functions/fisher.fish | source && fisher install jorgebucaran/fisher; fisher update"])
+    if r.ok() { success("fish plugins installed") } else { warning("fisher/plugin install had issues") }
+    success("fish tool completions generated (${generate_completions(m)?}/${m.completion_tools().len()})")
+    0
+}

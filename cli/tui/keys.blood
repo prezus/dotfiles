@@ -1,0 +1,133 @@
+/// What keys do, as plain functions of the state, so every screen's behaviour is testable without a terminal.
+namespace dotfiles
+
+/// `name` is a lower-case letter or a word such as "up"; an upper-case letter arrives with `shift`.
+@derive(Eq)
+pub struct Key { name: str, ctrl: bool = false, shift: bool = false, command: bool = false }
+
+pub fn key_of(ev: terminal.Event) -> Option<Key> {
+    let .Key { code, mods, kind, .. } = ev else { return .None }
+    if kind == terminal.KEY_RELEASE { return .None }
+    let shift = (mods & terminal.MOD_SHIFT) != 0
+    let name = if code == terminal.KEY_UP { "up" }
+        else if code == terminal.KEY_DOWN { "down" }
+        else if code == terminal.KEY_LEFT { "left" }
+        else if code == terminal.KEY_RIGHT { "right" }
+        else if code == terminal.KEY_ENTER { "return" }
+        else if code == terminal.KEY_ESCAPE { "escape" }
+        else if code == terminal.KEY_BACKSPACE { "backspace" }
+        else if code == terminal.KEY_PAGE_UP { "pageup" }
+        else if code == terminal.KEY_PAGE_DOWN { "pagedown" }
+        else if code == terminal.KEY_HOME { "home" }
+        else if code == terminal.KEY_END { "end" }
+        else if code == 32 { "space" }
+        else if code > 32 && code < 127 { std.text.lower(std.text.from_scalar(code)) }
+        else { return .None }
+    let upper = code >= 65 && code <= 90
+    .Some(Key {
+        name,
+        ctrl: (mods & terminal.MOD_CTRL) != 0,
+        shift: shift || upper,
+        command: (mods & (terminal.MOD_SUPER | terminal.MOD_META)) != 0,
+    })
+}
+
+pub fn is_quit(k: Key) -> bool { k.name == "q" || k.name == "escape" || (k.ctrl && k.name == "c") }
+
+pub fn is_copy(k: Key) -> bool { k.name == "c" && (k.command || (k.ctrl && k.shift)) }
+
+/// Moves a list cursor. `letters` allows j and k, which the dashboard needs for typing.
+pub fn move_cursor(cursor: u64, k: Key, count: u64, letters: bool) -> u64 {
+    let last = if count == 0 { 0 } else { count - 1 }
+    let at = std.num.min(cursor, last)
+    if k.name == "down" || (letters && k.name == "j") || (!letters && k.ctrl && k.name == "n") { return std.num.min(at + 1, last) }
+    if k.name == "up" || (letters && k.name == "k") || (!letters && k.ctrl && k.name == "p") { return if at == 0 { 0 } else { at - 1 } }
+    at
+}
+
+/// Lower is closer: a prefix beats a substring, which beats letters in order. `None` is no match.
+priv fn fuzzy_score(query: str, name: str) -> Option<u64> {
+    if name.starts_with(query) { return .Some(name.len() - query.len()) }
+    if (try name.find(query)) is .Ok(at) { return .Some(1000 + at) }
+    let from: u64 = 0
+    let first: Option<u64> = .None
+    for i in 0..query.len() {
+        let at = std.text.find_byte_from(name, from, { b => b == query.byte(i) })
+        let .Some(hit) = at else { return .None }
+        if first.is_none() { first = .Some(hit) }
+        from = hit + 1
+    }
+    let start = first ?? 0
+    .Some(2000 + start * 10 + (from - start - query.len()))
+}
+
+/// The names `query` matches, closest first. Ties keep their order.
+pub fn fuzzy_filter(query: str, names: Vec<str>) -> Vec<str> {
+    let hits: Vec<(u64, u64)> = []
+    for i in 0..names.len() { if fuzzy_score(query, names[i]) is .Some(s) { hits.push((s, i)) } }
+    if query != "" { hits.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } } }
+    hits.map { h => names[h.1].clone() }
+}
+
+pub fn is_typed(k: Key) -> bool {
+    if k.ctrl || k.command || k.name.len() != 1 { return false }
+    let b = k.name.byte(0)
+    std.text.is_ascii_lower(b) || std.text.is_ascii_digit(b) || b == '-'
+}
+
+/// The next entry starting with `letter`, going round.
+pub fn jump_to(names: Vec<str>, cursor: u64, letter: str) -> u64 {
+    for step in 1..names.len() + 1 {
+        let i = (cursor + step) % names.len()
+        if names[i].starts_with(letter) { return i }
+    }
+    cursor
+}
+
+/// Space, right and l go forward through `choices`; left and h go back.
+pub fn cycle_choice(choices: Vec<str>, now: str, k: Key) -> str {
+    let n = choices.len()
+    if n == 0 { return now.clone() }
+    let at = choices.find_index({ c => c == now }) ?? 0
+    if k.name == "space" || k.name == "right" || k.name == "l" { return choices[(at + 1) % n].clone() }
+    if k.name == "left" || k.name == "h" { return choices[(at + n - 1) % n].clone() }
+    now.clone()
+}
+
+/// How far above the newest line the output pane should look.
+pub fn scroll_to(offset: u64, k: Key, max: u64, page: u64) -> u64 {
+    if k.name == "up" || k.name == "k" { return std.num.min(offset + 1, max) }
+    if k.name == "down" || k.name == "j" { return offset.saturating_sub(1) }
+    if k.name == "pageup" { return std.num.min(offset + page, max) }
+    if k.name == "pagedown" { return offset.saturating_sub(page) }
+    if k.name == "end" || (k.name == "g" && k.shift) { return 0 }
+    if k.name == "g" || k.name == "home" { return max }
+    offset
+}
+
+/// The event as the emulator's own key type, which knows how a program in it expects each key. `None` for
+/// anything that is not a key going down.
+pub fn typed_key(ev: terminal.Event) -> Option<vt.KeyEvent> {
+    let .Key { code, mods, kind, .. } = ev else { return .None }
+    if kind == terminal.KEY_RELEASE { return .None }
+    let key: vt.Key = if code == terminal.KEY_ENTER { .Enter }
+        else if code == terminal.KEY_TAB { .Tab }
+        else if code == terminal.KEY_BACKSPACE { .Backspace }
+        else if code == terminal.KEY_ESCAPE { .Escape }
+        else if code == terminal.KEY_UP { .Up }
+        else if code == terminal.KEY_DOWN { .Down }
+        else if code == terminal.KEY_LEFT { .Left }
+        else if code == terminal.KEY_RIGHT { .Right }
+        else if code == terminal.KEY_HOME { .Home }
+        else if code == terminal.KEY_END { .End }
+        else if code == terminal.KEY_PAGE_UP { .PageUp }
+        else if code == terminal.KEY_PAGE_DOWN { .PageDown }
+        else if code == terminal.KEY_INSERT { .Insert }
+        else if code == terminal.KEY_DELETE { .Delete }
+        else if code >= terminal.KEY_F1 && code < terminal.KEY_F1 + 12 { .F((code - terminal.KEY_F1 + 1).to_u8()) }
+        else if code >= 32 && code < 0xE000 || code > 0xF8FF && code <= 0x10FFFF { .Char(code) }
+        else { return .None }
+    let plain = (mods & (terminal.MOD_CTRL | terminal.MOD_ALT | terminal.MOD_SUPER)) == 0
+    let text = if key is .Char(c) && plain { std.text.from_scalar(c) } else { "" }
+    .Some(vt.KeyEvent { key, mods: vt.KeyMods.from_ui_bits(mods), text })
+}

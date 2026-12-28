@@ -1,0 +1,49 @@
+namespace dotfiles
+
+priv fn k(name: str) -> Key { Key { name: name.clone() } }
+
+test "typing finds the closest command first" {
+    assert fuzzy_filter("re", ["rust", "retry-failed", "resolver", "reconcile"])[0] == "resolver"
+    assert fuzzy_filter("stw", ["skills", "stow"]) == ["stow"]
+    assert fuzzy_filter("", ["b", "a"]) == ["b", "a"]
+    assert fuzzy_filter("zz", ["b"]).len() == 0
+}
+
+test "the cursor stays inside the list" {
+    assert move_cursor(0, k("up"), 3, true) == 0
+    assert move_cursor(2, k("j"), 3, true) == 2
+    assert move_cursor(9, k("up"), 3, true) == 1
+    assert move_cursor(1, k("j"), 3, false) == 1
+}
+
+test "choices go round both ways" {
+    let c: Vec<str> = ["keep", "remove", "ignore"]
+    assert cycle_choice(c, "keep", k("left")) == "ignore"
+    assert cycle_choice(c, "ignore", k("space")) == "keep"
+}
+
+test "capital G follows the output again and g goes to the top" {
+    assert scroll_to(5, Key { name: "g", shift: true }, 40, 10) == 0
+    assert scroll_to(5, k("g"), 40, 10) == 40
+    assert scroll_to(5, k("pagedown"), 40, 10) == 0
+    assert scroll_to(35, k("pageup"), 40, 10) == 40
+}
+
+test "a first letter jumps, and repeats go round" {
+    let names: Vec<str> = ["status", "install", "stop"]
+    assert jump_to(names, 0, "s") == 2
+    assert jump_to(names, 2, "s") == 0
+}
+
+test "the window moves only when the cursor leaves it" {
+    assert window_for(0, 10, 3, 5) == Window { start: 0, end: 5 }
+    assert window_for(0, 10, 5, 5) == Window { start: 1, end: 6 }
+    assert window_for(8, 4, 0, 5) == Window { start: 0, end: 4 }
+}
+
+test "tall items are measured, and one always shows" {
+    assert fit_window([1, 4, 1, 1], 2, 5, 0) == Window { start: 1, end: 3 }
+    assert fit_window([9], 0, 3, 0) == Window { start: 0, end: 1 }
+    assert wrapped_rows("abcdef", 4, 0) == 2
+    assert elapsed_text(3_725_000_000_000) == "1:02:05"
+}

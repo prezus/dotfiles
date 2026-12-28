@@ -1,0 +1,215 @@
+namespace dotfiles
+
+priv fn f(d: std.r#test.TempDir, rel: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { write_file(d.join(rel)?, text)? }
+
+priv fn dir(d: std.r#test.TempDir, rel: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.make_dir_all(d.join(rel)?)? }
+
+priv fn ln(d: std.r#test.TempDir, to: str, rel: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir_name(d.join(rel)?))?
+    std.sys.Fs.symlink(to, d.join(rel)?)?
+}
+
+/// The plan for home/ plus home-linux/ onto target/, one line per action.
+priv fn outline(d: std.r#test.TempDir) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(d.join("target")?)?
+    let lines: Vec<str> = []
+    for a in plan_stow([d.join("home")?, d.join("home-linux")?], d.join("target")?)?.actions {
+        lines.push(match a.kind {
+            .Ok => "ok ${a.path}",
+            .Create => "create${if a.folds { "/" } else { "" }} ${a.path} -> ${a.target}",
+            .Relink => "relink ${a.path}",
+            .Reclaim => "reclaim ${a.path}",
+            .Conflict => "conflict ${a.path}: ${a.reason.text()}${if a.adoptable { " (adoptable)" } else { "" }}",
+        })
+    }
+    joined(lines, "\n")
+}
+
+test "a new file gets the relative link GNU Stow expects" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("stow")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        f(d, "home/.zshrc", "x")?
+        assert outline(d)? == "create .zshrc -> ../home/.zshrc"
+    }
+}
+
+test "a new directory folds" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("stow")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        f(d, "home/.config/ghostty/config", "x")?
+        assert outline(d)? == "create/ .config -> ../home/.config"
+    }
+}
+
+test "an existing directory is descended into" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("stow")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        f(d, "home/.config/ghostty/config", "x")?
+        dir(d, "target/.config")?
+        assert outline(d)? == "create/ .config/ghostty -> ../../home/.config/ghostty"
+    }
+}
+
+test "our own relative link is already right" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("stow")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        f(d, "home/.zshrc", "x")?
+        ln(d, "../home/.zshrc", "target/.zshrc")?
+        assert outline(d)? == "ok .zshrc"
+    }
+}
+
+test "a real file with other bytes conflicts" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("stow")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        f(d, "home/.zshrc", "ours")?
+        f(d, "target/.zshrc", "user data")?
+        assert outline(d)? == "conflict .zshrc: a real file exists here (adoptable)"
+    }
+}
+
+test "a real file with the same bytes is reclaimed" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("stow")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        f(d, "home/.zshrc", "same")?
+        f(d, "target/.zshrc", "same")?
+        assert outline(d)? == "reclaim .zshrc"
+    }
+}
+
+test "a real directory is never reclaimed" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("stow")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        f(d, "home/thing", "x")?
+        dir(d, "target/thing")?
+        assert outline(d)? == "conflict thing: a real directory exists where a file belongs"
+    }
+}
+
+test "truncated and extended files are not the same" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("stow")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        f(d, "home/a", "abcdef")?
+        f(d, "target/a", "abc")?
+        f(d, "home/b", "abc")?
+        f(d, "target/b", "abcdef")?
+        assert outline(d)? == "conflict a: a real file exists here (adoptable)\nconflict b: a real file exists here (adoptable)"
+    }
+}
+
+test "a link into a similarly named sibling is foreign" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("stow")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        f(d, "home/.zshrc", "ours")?
+        f(d, "home-old/.zshrc", "foreign")?
+        ln(d, "../home-old/.zshrc", "target/.zshrc")?
+        assert outline(d)? == "conflict .zshrc: a symlink pointing outside the repo"
+    }
+}
+
+test "an absolute link to the same bytes is reclaimed" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("stow")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        f(d, "home/.zshenv", "x")?
+        ln(d, d.join("home/.zshenv")?, "target/.zshenv")?
+        assert outline(d)? == "reclaim .zshenv"
+    }
+}
+
+test "an absolute link to other bytes conflicts" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("stow")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        f(d, "home/x.fish", "ours")?
+        f(d, "orb.fish", "foreign")?
+        ln(d, d.join("orb.fish")?, "target/x.fish")?
+        assert outline(d)? == "conflict x.fish: an absolute symlink — stow only claims relative ones"
+    }
+}
+
+test "a stale link inside the package is relinked" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("stow")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        f(d, "home/a", "a")?
+        f(d, "home/b", "b")?
+        ln(d, "../home/b", "target/a")?
+        assert outline(d)? == "relink a\ncreate b -> ../home/b"
+    }
+}
+
+test "files seen through a folded package link are never reclaimed" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("stow")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        f(d, "home/.config/git/ignore", "shared")?
+        f(d, "home-linux/.config/git/platform", "linux")?
+        dir(d, "target/.config")?
+        ln(d, "../../home/.config/git", "target/.config/git")?
+        assert outline(d)? == "ok .config/git/ignore\ncreate .config/git/platform -> ../../../home-linux/.config/git/platform"
+    }
+}
+
+test "files seen through a foreign directory link conflict" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("stow")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        f(d, "home/.config/git/ignore", "same")?
+        f(d, "home-linux/.config/git/platform", "linux")?
+        f(d, "foreign/ignore", "same")?
+        dir(d, "target/.config")?
+        ln(d, d.join("foreign")?, "target/.config/git")?
+        assert outline(d)? == "conflict .config/git/ignore: a symlink pointing outside the repo\nconflict .config/git/platform: a symlink pointing outside the repo"
+    }
+}
+
+test "a directory two packages supply does not fold" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("stow")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        f(d, "home/.config/fish/config.fish", "x")?
+        f(d, "home-linux/.config/fish/linux.fish", "x")?
+        assert outline(d)? == "create .config/fish/config.fish -> ../../../home/.config/fish/config.fish\ncreate .config/fish/linux.fish -> ../../../home-linux/.config/fish/linux.fish"
+    }
+}
+
+test "a directory one package supplies still folds below a shared one" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("stow")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        f(d, "home/.config/nvim/init.lua", "x")?
+        f(d, "home-linux/.config/linux-only", "x")?
+        assert outline(d)? == "create .config/linux-only -> ../../home-linux/.config/linux-only\ncreate/ .config/nvim -> ../../home/.config/nvim"
+    }
+}
+
+test "one file from two packages is a collision" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("stow")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        f(d, "home/.gitconfig", "a")?
+        f(d, "home-linux/.gitconfig", "b")?
+        assert outline(d)? == "conflict .gitconfig: supplied by more than one stow package — see AGENTS.md PLATFORMS"
+    }
+}
+
+test "a file that moved into an overlay is relinked" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("stow")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        dir(d, "home")?
+        f(d, "home-linux/.zshrc", "moved")?
+        ln(d, "../home/.zshrc", "target/.zshrc")?
+        assert outline(d)? == "relink .zshrc"
+    }
+}

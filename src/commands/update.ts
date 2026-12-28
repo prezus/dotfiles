@@ -168,7 +168,7 @@ async function pullRepos(): Promise<{ ok: boolean; selfChanged: boolean; detail?
   const changed = await probe(["git", "-C", DOTFILES_DIR, "diff", "--name-only", before, after])
   const touchedSelf = changed.stdout
     .split("\n")
-    .some((f) => f.startsWith("src/") || f === "bun.lock" || f === "package.json" || f === "dotfiles")
+    .some((f) => f.startsWith("cli/") || f.startsWith("src/") || f === "bun.lock" || f === "package.json" || f === "dotfiles")
   return outcome(touchedSelf)
 }
 

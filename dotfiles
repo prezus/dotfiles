@@ -1,23 +1,163 @@
 #!/usr/bin/env bash
 #
-# dotfiles — bootstrap shim for the TypeScript CLI.
+# dotfiles — builds the Blood CLI in cli/ on this machine and runs it.
 #
-# This is the ONLY bash that survives the rewrite, and it exists to solve one
-# problem: the CLI's job is to set up a bare Mac, but its own runtime is a
-# package it installs. `brew "oven-sh/bun/bun"` is packages/bundle:150, which
-# lands at step 3 of `dotfiles init` — so on a fresh machine bun does not exist
-# when this file is first executed.
+# The first run installs the pinned Blood compiler and builds; later runs only
+# rebuild when the sources change. When Blood can't be installed or the build
+# fails, the TypeScript CLI in src/ runs instead, so a pre-alpha compiler never
+# stands between a bare machine and its setup.
 #
-# Keep this bash 3.2 compatible. macOS ships bash 3.2.57 and steps 1-3 of a
-# fresh `init` run under it, before Homebrew's bash exists. That means: no
-# associative arrays, no `${var^^}`, no `mapfile`, and mind empty-array
-# expansion under `set -u`.
+# Everything said here goes to stderr: stdout belongs to the CLI, and fish
+# completion reads `dotfiles __commands` from it.
+#
+# Keep this bash 3.2 compatible. macOS ships bash 3.2.57 and a fresh `init` runs
+# under it, before Homebrew's bash exists. That means: no associative arrays, no
+# `${var^^}`, no `mapfile`, and mind empty-array expansion under `set -u`.
 
 set -euo pipefail
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CACHE="${XDG_CACHE_HOME:-$HOME/.cache}/dotfiles-cli"
 
-# ─── Egg #1: the runtime ────────────────────────────────────────────
+say() { echo "dotfiles: $*" >&2; }
+
+# A curl-installed bun is only on PATH in interactive shells. Both CLIs use it.
+if ! command -v bun >/dev/null 2>&1 && [ -x "$HOME/.bun/bin/bun" ]; then
+    PATH="$HOME/.bun/bin:$PATH"
+    export PATH
+fi
+
+# ─── The Blood CLI ──────────────────────────────────────────────────
+
+# Changes whenever a source file, a dependency, or the compiler version does.
+# Tests are not part of the program.
+# cksum, not a real digest: this runs on every tab press and guards nothing.
+source_key() {
+    (cd "$DIR/cli" && { echo "$DIR"; find . -type f \( -name '*.blood' -o -name package.lock \) ! -name '*_tests.blood' | LC_ALL=C sort | tr '\n' '\0' | xargs -0 cksum; } | cksum | tr ' ' '-')
+}
+
+# Prints the compiler's path, installing it first when it is missing.
+ensure_blood() {
+    local version="$1" home="$HOME/.blood/toolchains" host archive want got tmp
+    if [ -x "$home/v$version/blood" ]; then
+        echo "$home/v$version/blood"
+        return 0
+    fi
+    case "$(uname -sm)" in
+        "Darwin arm64") host=macos-arm64 ;;
+        "Linux x86_64") host=linux-x86_64 ;;
+        "Linux aarch64") host=linux-arm64 ;;
+        *) say "Blood has no build for $(uname -sm)"; return 1 ;;
+    esac
+    archive="blood-$version-$host.tar.gz"
+    want="$(awk -v f="$archive" '$2 == f { print $1 }' "$DIR/cli/toolchain.sha256")"
+    [ -n "$want" ] || { say "cli/toolchain.sha256 has no entry for $archive"; return 1; }
+
+    say "installing Blood $version..."
+    mkdir -p "$home"
+    # Same directory as the destination, so the final move is atomic.
+    tmp="$(mktemp -d "$home/.install.XXXXXX")" || return 1
+    if curl -fsSL --proto '=https' --tlsv1.2 -o "$tmp/$archive" \
+        "https://github.com/anomalyco/blood/releases/download/v$version/$archive"; then
+        if command -v sha256sum >/dev/null 2>&1; then got="$(sha256sum "$tmp/$archive")"; else got="$(shasum -a 256 "$tmp/$archive")"; fi
+        if [ "${got%% *}" != "$want" ]; then
+            say "$archive does not match its SHA-256 in cli/toolchain.sha256; not installed"
+        elif mkdir "$tmp/v$version" && tar -xzf "$tmp/$archive" -C "$tmp/v$version" && [ -x "$tmp/v$version/blood" ]; then
+            # Left over from an interrupted install by something else, or it would have been used above.
+            [ ! -e "$home/v$version" ] || mv "$home/v$version" "$tmp/old"
+            mv "$tmp/v$version" "$home/v$version"
+        fi
+    else
+        say "could not download $archive"
+    fi
+    rm -rf "$tmp"
+    [ -x "$home/v$version/blood" ] || return 1
+    echo "$home/v$version/blood"
+}
+
+# Blood links with Clang 16 or newer.
+ensure_clang() {
+    if [ "$(uname -s)" = "Darwin" ]; then
+        xcode-select -p >/dev/null 2>&1 && return 0
+        say "Blood needs the Xcode Command Line Tools (xcode-select --install)"
+        return 1
+    fi
+    local major
+    major="$(clang -dumpversion 2>/dev/null | cut -d. -f1)" || major=""
+    [ "${major:-0}" -ge 16 ] && return 0
+    # sudo asks for a password, so only when someone can type it.
+    if command -v pacman >/dev/null 2>&1 && [ -t 0 ] && [ -t 2 ]; then
+        say "Blood needs clang; installing it with pacman..."
+        sudo pacman -S --needed --noconfirm clang >&2 && return 0
+    fi
+    say "Blood needs Clang 16 or newer"
+    return 1
+}
+
+# Builds $1. The new binary is moved into place whole, so a build that is
+# interrupted, or runs twice at once, never leaves half a program.
+build_cli() {
+    local out="$1" version blood
+    version="$(sed -n 's/^ *toolchain: "\([0-9.]*\)".*/\1/p' "$DIR/cli/package.blood")"
+    [ -n "$version" ] || { say "cli/package.blood names no toolchain"; return 1; }
+    ensure_clang || return 1
+    blood="$(ensure_blood "$version")" || return 1
+    say "building the CLI..."
+    if ! (cd "$DIR/cli" && "$blood" pkg fetch </dev/null >&2 || true; cd "$DIR/cli" && "$blood" build -o "$out.$$" </dev/null >&2); then
+        rm -f "$out.$$"
+        # Don't repeat a build that cannot work on every run. A source change tries again at
+        # once, anything else (the network was down) after ten minutes.
+        : >"$out.failed"
+        say "the build failed (to try again: rm '$out.failed')"
+        return 1
+    fi
+    if [ "$(source_key)" != "$KEY" ]; then
+        # A pull during the build: this binary belongs to neither version.
+        rm -f "$out.$$"
+        say "the sources changed during the build; run it again"
+        return 1
+    fi
+    mv -f "$out.$$" "$out"
+    ln -sfn "$out" "$CACHE/latest"
+    find "$CACHE" -type f ! -name "$(basename "$out")" -mmin +60 -exec rm -f {} +
+}
+
+if [ -f "$DIR/cli/package.blood" ]; then
+    # Whatever goes wrong here, the TypeScript CLI below still runs.
+    KEY="$(source_key)" || KEY=""
+    BIN="$CACHE/${KEY:-none}"
+    if [ ! -x "$BIN" ] && [ "${1:-}" = "__commands" ]; then
+        # A tab press must not wait for a build; the previous list is close enough. The
+        # names with a dot are builds in progress and failure markers.
+        for OLD in "$CACHE"/* "$CACHE/latest"; do
+            case "${OLD##*/}" in *.*) continue ;; esac
+            if [ -f "$OLD" ] && [ -x "$OLD" ]; then BIN="$OLD"; fi
+        done
+    fi
+    if [ ! -x "$BIN" ]; then
+        if [ -z "$KEY" ] || ! mkdir -p "$CACHE" || [ ! -w "$CACHE" ]; then
+            say "cannot use $CACHE"
+        elif [ -n "$(find "$BIN.failed" -mmin -10 2>/dev/null)" ]; then
+            say "the last build failed (to try again: rm '$BIN.failed')"
+        else
+            build_cli "$BIN" || true
+        fi
+    fi
+    if [ -x "$BIN" ]; then
+        # exec only comes back when the program cannot start at all. Then it is worth nothing.
+        # (bash 3.2 only honours execfail with errexit off.)
+        set +e
+        shopt -s execfail
+        DOTFILES_CLI_ROOT="$DIR" exec "$BIN" "$@"
+        shopt -u execfail
+        set -e
+        say "$BIN does not start; it will be built again next time"
+        rm -f "$BIN"
+    fi
+    say "using the TypeScript CLI instead"
+fi
+
+# ─── The fallback: the TypeScript CLI, and the bun it runs on ────────
 # Prefer Homebrew's bun so we converge on the same copy packages/bundle
 # tracks. The curl installer is the bare-machine fallback; once brew exists a
 # later `init` supersedes it (conf.d/paths.fish already ranks ~/.bun/bin below
@@ -45,7 +185,7 @@ if ! command -v bun >/dev/null 2>&1; then
     export PATH
 fi
 
-# ─── Egg #2: dependencies ───────────────────────────────────────────
+# ─── Its dependencies ───────────────────────────────────────────────
 # A fresh clone has no node_modules. Any command needing them also needs the
 # network, so installing here costs nothing we weren't already paying.
 #

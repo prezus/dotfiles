@@ -1,0 +1,272 @@
+/// The visualizer: one page that needs nothing else. Its script repeats the chord rules in chord.blood, and the
+/// two must agree, because a profile recorded here is compared with one recorded there.
+namespace dotfiles
+
+pub fn keys_page(raw: bool, p: Platform) -> str {
+    KEYS_PAGE.replace("@MODE@", if raw { "raw" } else { "dom" }).replace("@PLATFORM@", p.name())
+}
+
+const KEYS_PAGE: str = r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>dotfiles keys</title>
+<style>
+:root {
+  --bg: #f6f7f9; --fg: #1b1d21; --dim: #6b7280; --line: #d6d9de;
+  --key: #ffffff; --active: #2563eb; --activefg: #ffffff; --raw: #b45309;
+  --panel: #ffffff; --same: #15803d; --differs: #b91c1c;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #121417; --fg: #e6e8eb; --dim: #9099a6; --line: #2a2f36;
+    --key: #1b1f24; --active: #3b82f6; --activefg: #ffffff; --raw: #f59e0b;
+    --panel: #171a1e; --same: #4ade80; --differs: #f87171;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0; padding: 24px; background: var(--bg); color: var(--fg);
+  font: 14px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+h1 { font-size: 15px; margin: 0 0 4px; letter-spacing: -0.01em; }
+.sub { color: var(--dim); margin: 0 0 20px; font-size: 13px; }
+.kbd { max-width: 900px; margin: 0 0 24px; }
+.row { display: flex; gap: 5px; margin-bottom: 5px; }
+.key {
+  height: 46px; border: 1px solid var(--line); border-radius: 6px;
+  background: var(--key); display: flex; align-items: center;
+  justify-content: center; font-size: 11px; color: var(--dim);
+  transition: background 40ms linear, color 40ms linear;
+  min-width: 0; overflow: hidden;
+}
+.key.active { background: var(--active); color: var(--activefg); border-color: var(--active); }
+.key.evdev { background: var(--raw); color: #fff; border-color: var(--raw); }
+.panel {
+  max-width: 900px; background: var(--panel); border: 1px solid var(--line);
+  border-radius: 8px; padding: 16px;
+}
+.grid { display: grid; grid-template-columns: 120px 1fr; gap: 6px 16px; }
+.grid dt { color: var(--dim); font-size: 12px; }
+.grid dd {
+  margin: 0; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 13px;
+}
+.chord { font-size: 20px; font-weight: 600; letter-spacing: 0.02em; }
+.note { color: var(--dim); font-size: 12px; margin-top: 14px; }
+.rec { max-width: 900px; margin-bottom: 20px; }
+.prompt { font-size: 19px; font-weight: 600; margin: 0 0 6px; }
+.progress { color: var(--dim); font-size: 12px; }
+.controls { margin-top: 12px; display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+button, input {
+  font: inherit; padding: 6px 12px; border-radius: 6px;
+  border: 1px solid var(--line); background: var(--key); color: var(--fg);
+}
+button { cursor: pointer; }
+.hidden { display: none; }
+.done { color: var(--same); font-weight: 600; }
+</style>
+</head>
+<body>
+<h1>dotfiles keys</h1>
+<p class="sub" id="sub"></p>
+
+<div class="rec hidden" id="rec">
+  <p class="prompt" id="prompt"></p>
+  <p class="progress" id="progress"></p>
+  <div class="controls">
+    <button id="skip">Skip (→)</button>
+    <input id="manual" placeholder="or type it: Meta+KeyW" size="24">
+    <button id="manualGo">Set</button>
+  </div>
+  <p class="note">
+    Chrome will not let a page intercept a few chords — Cmd/Ctrl+W, Cmd/Ctrl+T,
+    Cmd/Ctrl+N among them. Type those into the box rather than pressing them,
+    or the tab closes instead.
+  </p>
+</div>
+
+<div class="kbd" id="kbd"><div class="row"><div class="key" data-code="Escape" style="flex:1 0 0"><span>esc</span></div><div class="key" data-code="F1" style="flex:1 0 0"><span>F1</span></div><div class="key" data-code="F2" style="flex:1 0 0"><span>F2</span></div><div class="key" data-code="F3" style="flex:1 0 0"><span>F3</span></div><div class="key" data-code="F4" style="flex:1 0 0"><span>F4</span></div><div class="key" data-code="F5" style="flex:1 0 0"><span>F5</span></div><div class="key" data-code="F6" style="flex:1 0 0"><span>F6</span></div><div class="key" data-code="F7" style="flex:1 0 0"><span>F7</span></div><div class="key" data-code="F8" style="flex:1 0 0"><span>F8</span></div><div class="key" data-code="F9" style="flex:1 0 0"><span>F9</span></div><div class="key" data-code="F10" style="flex:1 0 0"><span>F10</span></div><div class="key" data-code="F11" style="flex:1 0 0"><span>F11</span></div><div class="key" data-code="F12" style="flex:1 0 0"><span>F12</span></div><div class="key" data-code="PrintScreen" style="flex:1 0 0"><span>prt</span></div><div class="key" data-code="Delete" style="flex:1 0 0"><span>del</span></div></div><div class="row"><div class="key" data-code="Backquote" style="flex:1 0 0"><span>`</span></div><div class="key" data-code="Digit1" style="flex:1 0 0"><span>1</span></div><div class="key" data-code="Digit2" style="flex:1 0 0"><span>2</span></div><div class="key" data-code="Digit3" style="flex:1 0 0"><span>3</span></div><div class="key" data-code="Digit4" style="flex:1 0 0"><span>4</span></div><div class="key" data-code="Digit5" style="flex:1 0 0"><span>5</span></div><div class="key" data-code="Digit6" style="flex:1 0 0"><span>6</span></div><div class="key" data-code="Digit7" style="flex:1 0 0"><span>7</span></div><div class="key" data-code="Digit8" style="flex:1 0 0"><span>8</span></div><div class="key" data-code="Digit9" style="flex:1 0 0"><span>9</span></div><div class="key" data-code="Digit0" style="flex:1 0 0"><span>0</span></div><div class="key" data-code="Minus" style="flex:1 0 0"><span>-</span></div><div class="key" data-code="Equal" style="flex:1 0 0"><span>=</span></div><div class="key" data-code="Backspace" style="flex:2 0 0"><span>backspace</span></div><div class="key" data-code="Home" style="flex:1 0 0"><span>home</span></div></div><div class="row"><div class="key" data-code="Tab" style="flex:1.5 0 0"><span>tab</span></div><div class="key" data-code="KeyQ" style="flex:1 0 0"><span>Q</span></div><div class="key" data-code="KeyW" style="flex:1 0 0"><span>W</span></div><div class="key" data-code="KeyE" style="flex:1 0 0"><span>E</span></div><div class="key" data-code="KeyR" style="flex:1 0 0"><span>R</span></div><div class="key" data-code="KeyT" style="flex:1 0 0"><span>T</span></div><div class="key" data-code="KeyY" style="flex:1 0 0"><span>Y</span></div><div class="key" data-code="KeyU" style="flex:1 0 0"><span>U</span></div><div class="key" data-code="KeyI" style="flex:1 0 0"><span>I</span></div><div class="key" data-code="KeyO" style="flex:1 0 0"><span>O</span></div><div class="key" data-code="KeyP" style="flex:1 0 0"><span>P</span></div><div class="key" data-code="BracketLeft" style="flex:1 0 0"><span>[</span></div><div class="key" data-code="BracketRight" style="flex:1 0 0"><span>]</span></div><div class="key" data-code="Backslash" style="flex:1.5 0 0"><span>\</span></div><div class="key" data-code="End" style="flex:1 0 0"><span>end</span></div></div><div class="row"><div class="key" data-code="CapsLock" style="flex:1.75 0 0"><span>caps</span></div><div class="key" data-code="KeyA" style="flex:1 0 0"><span>A</span></div><div class="key" data-code="KeyS" style="flex:1 0 0"><span>S</span></div><div class="key" data-code="KeyD" style="flex:1 0 0"><span>D</span></div><div class="key" data-code="KeyF" style="flex:1 0 0"><span>F</span></div><div class="key" data-code="KeyG" style="flex:1 0 0"><span>G</span></div><div class="key" data-code="KeyH" style="flex:1 0 0"><span>H</span></div><div class="key" data-code="KeyJ" style="flex:1 0 0"><span>J</span></div><div class="key" data-code="KeyK" style="flex:1 0 0"><span>K</span></div><div class="key" data-code="KeyL" style="flex:1 0 0"><span>L</span></div><div class="key" data-code="Semicolon" style="flex:1 0 0"><span>;</span></div><div class="key" data-code="Quote" style="flex:1 0 0"><span>'</span></div><div class="key" data-code="Enter" style="flex:2.25 0 0"><span>enter</span></div><div class="key" data-code="PageUp" style="flex:1 0 0"><span>pgup</span></div></div><div class="row"><div class="key" data-code="ShiftLeft" style="flex:2.25 0 0"><span>shift</span></div><div class="key" data-code="KeyZ" style="flex:1 0 0"><span>Z</span></div><div class="key" data-code="KeyX" style="flex:1 0 0"><span>X</span></div><div class="key" data-code="KeyC" style="flex:1 0 0"><span>C</span></div><div class="key" data-code="KeyV" style="flex:1 0 0"><span>V</span></div><div class="key" data-code="KeyB" style="flex:1 0 0"><span>B</span></div><div class="key" data-code="KeyN" style="flex:1 0 0"><span>N</span></div><div class="key" data-code="KeyM" style="flex:1 0 0"><span>M</span></div><div class="key" data-code="Comma" style="flex:1 0 0"><span>,</span></div><div class="key" data-code="Period" style="flex:1 0 0"><span>.</span></div><div class="key" data-code="Slash" style="flex:1 0 0"><span>/</span></div><div class="key" data-code="ShiftRight" style="flex:1.75 0 0"><span>shift</span></div><div class="key" data-code="ArrowUp" style="flex:1 0 0"><span>↑</span></div><div class="key" data-code="PageDown" style="flex:1 0 0"><span>pgdn</span></div></div><div class="row"><div class="key" data-code="ControlLeft" style="flex:1.25 0 0"><span>ctrl</span></div><div class="key" data-code="MetaLeft" style="flex:1.25 0 0"><span>super</span></div><div class="key" data-code="AltLeft" style="flex:1.25 0 0"><span>alt</span></div><div class="key" data-code="Space" style="flex:6.25 0 0"><span></span></div><div class="key" data-code="AltRight" style="flex:1.25 0 0"><span>alt</span></div><div class="key" data-code="MetaRight" style="flex:1.25 0 0"><span>super</span></div><div class="key" data-code="ContextMenu" style="flex:1.25 0 0"><span>menu</span></div><div class="key" data-code="ControlRight" style="flex:1.25 0 0"><span>ctrl</span></div><div class="key" data-code="ArrowLeft" style="flex:1 0 0"><span>←</span></div><div class="key" data-code="ArrowDown" style="flex:1 0 0"><span>↓</span></div><div class="key" data-code="ArrowRight" style="flex:1 0 0"><span>→</span></div></div></div>
+
+<div class="panel">
+  <dl class="grid">
+    <dt>chord</dt><dd class="chord" id="v-chord">—</dd>
+    <dt>event.code</dt><dd id="v-code">—</dd>
+    <dt>event.key</dt><dd id="v-key">—</dd>
+    <dt>modifiers</dt><dd id="v-mods">—</dd>
+    <dt>source</dt><dd id="v-source">—</dd>
+  </dl>
+  <p class="note" id="hint"></p>
+</div>
+
+<script>
+(function () {
+  var MODE = "@MODE@";
+  var PLATFORM = "@PLATFORM@";
+  var ACTIONS = [{"id":"copy","group":"edit","prompt":"Copy"},{"id":"paste","group":"edit","prompt":"Paste"},{"id":"cut","group":"edit","prompt":"Cut"},{"id":"select-all","group":"edit","prompt":"Select all"},{"id":"undo","group":"edit","prompt":"Undo"},{"id":"redo","group":"edit","prompt":"Redo"},{"id":"save","group":"edit","prompt":"Save"},{"id":"find","group":"edit","prompt":"Find"},{"id":"find-next","group":"edit","prompt":"Find next"},{"id":"line-start","group":"text","prompt":"Jump to start of line"},{"id":"line-end","group":"text","prompt":"Jump to end of line"},{"id":"doc-start","group":"text","prompt":"Jump to start of document"},{"id":"doc-end","group":"text","prompt":"Jump to end of document"},{"id":"word-left","group":"text","prompt":"Move one word left"},{"id":"word-right","group":"text","prompt":"Move one word right"},{"id":"select-line-start","group":"text","prompt":"Select to start of line"},{"id":"select-line-end","group":"text","prompt":"Select to end of line"},{"id":"delete-word-left","group":"text","prompt":"Delete the word to the left"},{"id":"delete-to-line-start","group":"text","prompt":"Delete to start of line"},{"id":"new-tab","group":"tab","prompt":"New tab"},{"id":"close-tab","group":"tab","prompt":"Close tab"},{"id":"reopen-tab","group":"tab","prompt":"Reopen the last closed tab"},{"id":"next-tab","group":"tab","prompt":"Next tab"},{"id":"prev-tab","group":"tab","prompt":"Previous tab"},{"id":"first-tab","group":"tab","prompt":"Jump to the first tab"},{"id":"new-window","group":"window","prompt":"New window"},{"id":"close-window","group":"window","prompt":"Close window"},{"id":"quit-app","group":"window","prompt":"Quit the application"},{"id":"app-switcher","group":"window","prompt":"Switch between windows"},{"id":"fullscreen","group":"window","prompt":"Toggle fullscreen"},{"id":"launcher","group":"system","prompt":"Open the launcher (Spotlight / Omarchy menu)"},{"id":"reload","group":"system","prompt":"Reload the page"},{"id":"address-bar","group":"system","prompt":"Focus the address bar"},{"id":"command-palette","group":"system","prompt":"Open the command palette"},{"id":"preferences","group":"system","prompt":"Open preferences"},{"id":"screenshot","group":"system","prompt":"Take a screenshot of a region"},{"id":"lock","group":"system","prompt":"Lock the screen"}];
+
+  // Mirrors src/lib/keyboard/chord.ts. The order is the contract: two chords
+  // are equal exactly when these strings are equal, so a profile recorded here
+  // must sort identically to one the evdev reader produced.
+  var ORDER = ['Ctrl', 'Alt', 'Shift', 'Meta'];
+  var SELF = {
+    ControlLeft: 'Ctrl', ControlRight: 'Ctrl', AltLeft: 'Alt', AltRight: 'Alt',
+    ShiftLeft: 'Shift', ShiftRight: 'Shift', MetaLeft: 'Meta', MetaRight: 'Meta'
+  };
+  var GLYPH = { Ctrl: '⌃', Alt: '⌥', Shift: '⇧', Meta: '⌘' };
+  var LNAME = { Ctrl: 'Ctrl', Alt: 'Alt', Shift: 'Shift', Meta: 'Super' };
+
+  function chordOf(code, held) {
+    var self = SELF[code];
+    var set = {};
+    for (var i = 0; i < held.length; i++) set[held[i]] = true;
+    if (self) set[self] = true;
+    var mods = ORDER.filter(function (m) { return set[m]; });
+    return self ? mods.join('+') : mods.concat([code]).join('+');
+  }
+
+  function baseLabel(code) {
+    if (code.indexOf('Key') === 0) return code.slice(3);
+    if (code.indexOf('Digit') === 0) return code.slice(5);
+    if (code.indexOf('Arrow') === 0) return code.slice(5);
+    return code;
+  }
+
+  function describe(chord) {
+    var parts = chord.split('+');
+    var last = parts[parts.length - 1];
+    var bare = ORDER.indexOf(last) !== -1;
+    var mods = (bare ? parts : parts.slice(0, -1)).map(function (p) {
+      return PLATFORM === 'darwin' ? GLYPH[p] : LNAME[p];
+    });
+    if (bare) return PLATFORM === 'darwin' ? mods.join('') : mods.join('+');
+    var base = baseLabel(last);
+    return PLATFORM === 'darwin' ? mods.join('') + base : mods.concat([base]).join('+');
+  }
+
+  function heldFrom(e) {
+    var held = [];
+    if (e.ctrlKey) held.push('Ctrl');
+    if (e.altKey) held.push('Alt');
+    if (e.shiftKey) held.push('Shift');
+    if (e.metaKey) held.push('Meta');
+    return held;
+  }
+
+  var kbd = document.getElementById('kbd');
+  function keyEl(code) { return kbd.querySelector('[data-code="' + code + '"]'); }
+
+  function light(code, cls) {
+    var el = keyEl(code);
+    if (!el) return;
+    el.classList.add(cls);
+    if (cls === 'evdev') setTimeout(function () { el.classList.remove('evdev'); }, 160);
+  }
+
+  function show(code, key, chord, source) {
+    document.getElementById('v-chord').textContent = describe(chord);
+    document.getElementById('v-code').textContent = code;
+    document.getElementById('v-key').textContent = key;
+    document.getElementById('v-mods').textContent = chord.split('+').slice(0, -1).join(' ') || '—';
+    document.getElementById('v-source').textContent = source;
+  }
+
+  // ---- record mode -------------------------------------------------------
+  var recording = false;
+  var queue = [];
+  var results = [];
+  var recEl = document.getElementById('rec');
+
+  function renderPrompt() {
+    if (queue.length === 0) {
+      document.getElementById('prompt').innerHTML = '<span class="done">Captured. Saving…</span>';
+      document.getElementById('progress').textContent = '';
+      fetch('/record', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(results)
+      }).then(function () {
+        document.getElementById('prompt').innerHTML =
+          '<span class="done">Saved. You can close this tab.</span>';
+      });
+      recording = false;
+      return;
+    }
+    var total = results.length + queue.length;
+    document.getElementById('prompt').textContent = 'Press: ' + queue[0].prompt;
+    document.getElementById('progress').textContent =
+      (results.length + 1) + ' of ' + total + '  ·  ' + queue[0].group;
+  }
+
+  function record(chord) {
+    if (queue.length === 0) return;
+    results.push({ action: queue[0].id, chord: chord });
+    queue.shift();
+    renderPrompt();
+  }
+
+  document.getElementById('skip').addEventListener('click', function () { record(null); });
+  document.getElementById('manualGo').addEventListener('click', function () {
+    var raw = document.getElementById('manual').value.trim();
+    document.getElementById('manual').value = '';
+    if (raw) record(raw);
+  });
+
+  // ---- DOM source --------------------------------------------------------
+  document.addEventListener('keydown', function (e) {
+    // Stops the page acting on a chord being measured. Chrome reserves a few
+    // (Cmd/Ctrl+W, +T, +N) and ignores this, hence the manual-entry box.
+    e.preventDefault();
+    var chord = chordOf(e.code, heldFrom(e));
+    light(e.code, 'active');
+    show(e.code, e.key, chord, 'dom');
+    if (recording && !SELF[e.code] && !e.repeat) record(chord);
+  });
+
+  document.addEventListener('keyup', function (e) {
+    e.preventDefault();
+    var el = keyEl(e.code);
+    if (el) el.classList.remove('active');
+  });
+
+  window.addEventListener('blur', function () {
+    var active = kbd.querySelectorAll('.active');
+    for (var i = 0; i < active.length; i++) active[i].classList.remove('active');
+  });
+
+  // ---- evdev source ------------------------------------------------------
+  if (MODE === 'raw') {
+    var ws = new WebSocket((location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws');
+    ws.addEventListener('message', function (ev) {
+      var p = JSON.parse(ev.data);
+      if (p.phase === 'release') return;
+      light(p.code, 'evdev');
+      show(p.code, '—', p.chord, 'evdev');
+      if (recording && !SELF[p.code] && p.phase === 'press') record(p.chord);
+    });
+    ws.addEventListener('close', function () {
+      document.getElementById('hint').textContent = 'evdev stream closed.';
+    });
+  }
+
+  // ---- boot --------------------------------------------------------------
+  var params = new URLSearchParams(location.search);
+  if (params.get('record') === '1') {
+    var only = params.get('group');
+    queue = ACTIONS.filter(function (a) { return !only || a.group === only; });
+    recording = true;
+    recEl.classList.remove('hidden');
+    renderPrompt();
+  }
+
+  document.getElementById('sub').textContent =
+    MODE === 'raw'
+      ? 'Reading evdev below the compositor — chords Hyprland grabs show in amber.'
+      : 'Reading browser key events. Chords the compositor grabs never arrive here; use --raw.';
+  document.getElementById('hint').textContent =
+    'event.code is the physical key and never changes. event.key is what the layout resolved it to — that is the pair that tells you whether a remap took effect.';
+})();
+</script>
+</body>
+</html>"##

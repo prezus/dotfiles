@@ -1,0 +1,25 @@
+namespace dotfiles
+
+test "updating the ssh config twice changes nothing more" {
+    let once = update_ssh_config("Include x\n\nHost a\n", "/s")?
+    assert once.starts_with("Include x\n\nHost a\n# >>> dotfiles managed ssh >>>\nHost *\n")
+    assert update_ssh_config(once, "/s")? == once
+}
+
+test "a block under the old name is replaced, not duplicated" {
+    let old = "# >>> dot managed ssh >>>\nHost old\n# <<< dot managed ssh <<<\nHost mine\n"
+    let next = update_ssh_config(old, "/s")?
+    assert !next.contains("Host old")
+    assert next.starts_with("Host mine\n")
+}
+
+priv fn refused(config: str) -> str {
+    try { update_ssh_config(config, "/s")? } catch { BadMarkers { why } => "refused: $why" }
+}
+
+test "unpaired markers are refused" {
+    assert refused("a\n# >>> dotfiles managed ssh >>>\nHost mine\n").starts_with("refused: line 2: block is never closed")
+    assert refused("a\n# <<< dotfiles managed ssh <<<\n").starts_with("refused: line 2:")
+    let nested = "# >>> dotfiles managed ssh >>>\n# >>> dot managed ssh >>>\n# <<< dotfiles managed ssh <<<\n"
+    assert refused(nested).starts_with("refused: line 2:")
+}

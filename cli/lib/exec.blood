@@ -1,0 +1,201 @@
+/// Subprocesses, and the environment they inherit.
+///
+/// The environment is one mutable set threaded through a run: `init` installs Homebrew in step 1 and
+/// step 3 must find `brew`, although neither was on PATH when the process started. Get this wrong and
+/// `init` breaks only on a fresh machine.
+namespace dotfiles
+
+pub shareable service Vars {
+    fn get(name: str) -> Option<str> from {};
+    fn set(name: str, value: str);
+    fn all() -> Vec<(str, str)> from {};
+}
+
+priv fn vars_store(move start: Vec<(str, str)>) -> std.sync.Shared<std.sync.Mutex<Vec<(str, str)>>> {
+    std.sync.Shared.new_mutex<Vec<(str, str)>>(move start)
+}
+
+pub layer Vars.Live(move start: Vec<(str, str)>): Vars {
+    let held: std.sync.Shared<std.sync.Mutex<Vec<(str, str)>>> = vars_store(move start)
+
+    fn get(name: str) -> Option<str> {
+        std.sync.Shared.with_mutex(held, { vars =>
+            for v in vars {
+                if v.0 == name { return .Some(v.1.clone()) }
+            }
+            .None
+        })
+    }
+
+    fn set(name: str, value: str) {
+        std.sync.Shared.with_mutex(held, { mut vars =>
+            for i in 0..vars.len() {
+                if vars[i].0 == name {
+                    vars[i].1 = value.clone()
+                    return
+                }
+            }
+            vars.push((name.clone(), value.clone()))
+        })
+    }
+
+    fn all() -> Vec<(str, str)> { std.sync.Shared.with_mutex(held, { vars => vars.clone() }) }
+}
+
+/// Puts `value` at the front of a PATH-like variable, without duplicating it.
+pub fn Vars.prepend(name: str, value: str) needs { Vars } {
+    let parts: Vec<str> = [value.clone()]
+    for p in (Vars.get(name) ?? "").split(":") {
+        if p != "" && p != value { parts.push(p.clone()) }
+    }
+    Vars.set(name, std.text.join(parts, ":"))
+}
+
+/// What a finished child said. A nonzero exit is an ordinary answer, not a failure.
+pub struct RunResult {
+    code: u8,
+    stdout: str,
+    stderr: str,
+}
+
+pub fn RunResult.ok(r: RunResult) -> bool { r.code == 0 }
+
+/// The executable `bin` names on the threaded PATH, like `command -v`.
+pub fn which(bin: str) -> Option<str> needs { Vars, std.sys.Fs } {
+    if bin.contains("/") { return if is_executable(bin) { .Some(bin.clone()) } else { .None } }
+    for dir in (Vars.get("PATH") ?? "").split(":") {
+        if dir == "" { continue }
+        let path = std.path.join(dir, bin)
+        if is_executable(path) { return .Some(path) }
+    }
+    .None
+}
+
+priv fn is_executable(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?
+        st.kind is .File && (st.mode & 73) != 0
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Runs `argv` and captures its output. A program that cannot be started answers 127, the shell's
+/// "command not found".
+pub fn probe(argv: Vec<str>, cwd: str = "") -> RunResult needs { Vars, std.sys.Fs, std.sys.Process } {
+    let .Some(program) = which(argv[0]) else {
+        return RunResult { code: 127, stdout: "", stderr: "${argv[0]}: command not found" }
+    }
+    let cmd = std.sys.command(program)
+    for i in 1..argv.len() { cmd.args.push(argv[i].clone()) }
+    cmd.cwd = cwd.clone()
+    let env: Vec<str> = []
+    for v in Vars.all() { env.push("${v.0}=${v.1}") }
+    cmd.env = .Some(env)
+    try {
+        let out = std.sys.Process.run_status(cmd)?
+        let code: u8 = match out.status {
+            .Code(c) => c,
+            .Signal(n) => 128 + n,
+            .Unknown => 1,
+        }
+        RunResult { code, stdout: out.stdout.clone(), stderr: out.stderr.clone() }
+    } catch {
+        e => RunResult { code: 127, stdout: "", stderr: "$e" },
+    }
+}
+
+/// Runs `argv` on this process's own terminal and returns its exit code.
+pub fn run_inherited(argv: Vec<str>, cwd: str) -> u8 needs { Vars, std.sys.Fs, std.sys.Process } {
+    let .Some(program) = which(argv[0]) else { return 127 }
+    let raw: Vec<std.bytes.Bytes> = [std.bytes.Bytes.from_vec(std.bytes.of_str(program))]
+    for i in 1..argv.len() { raw.push(std.bytes.Bytes.from_vec(std.bytes.of_str(argv[i]))) }
+    let cmd = std.sys.RawCommand.new(move raw)
+    cmd.cwd = cwd.clone()
+    try {
+        cmd.env = .Some(std.sys.EnvMap.from(Vars.all())?)
+        let opts = std.sys.SpawnOptions { stdin: .Inherit, stdout: .Inherit, stderr: .Inherit, own_group: false, reset_sigpipe: true }
+        exit_code(std.sys.run_raw_inherit(cmd, opts)?)
+    } catch {
+        std.sys.IoError { .. } | std.Malformed { .. } => 127,
+    }
+}
+
+priv fn exit_code(e: std.sys.Exit) -> u8 {
+    match e {
+        .Code(c) => c,
+        .Signal(n) => 128 + n,
+        .Unknown => 1,
+    }
+}
+
+pub fn has_command(bin: str) -> bool needs { Vars, std.sys.Fs } { which(bin).is_some() }
+
+/// Takes in `export KEY=value` lines as `brew shellenv` and ~/.cargo/env print them, where bash would
+/// `eval` them. Handles the trailing `;` and the `$${PATH+:$$PATH}` self-reference brew emits.
+pub fn absorb_shellenv(output: str) needs { Vars } {
+    for line in output.split("\n") {
+        let l = line.trim()
+        if !l.starts_with("export ") { continue }
+        let rest = l[7..].trim()
+        let at = rest.find("=") ?? 0
+        if at == 0 || ident_len(rest, 0) != at { continue }
+        let value = rest[at + 1..].trim()
+        while value.ends_with(";") { value = value[..value.len() - 1].clone() }
+        let name = rest[..at].clone()
+        Vars.set(name, expand(unquote(value)))
+    }
+}
+
+/// Length of the shell variable name starting at `from`.
+priv fn ident_len(s: str, from: u64) -> u64 {
+    let i = from
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = b == '_' || std.text.is_ascii_alpha(b) || (i > from && std.text.is_ascii_digit(b))
+        if !ok { break }
+        i += 1
+    }
+    i - from
+}
+
+/// The parameter expansions shellenv files use: $$A, $${A}, and the +, :+, - and :- forms.
+priv fn expand(s: str) -> str needs { Vars } {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let next = s.find_from("$$", i) ?? s.len()
+        out.push(s[i..next])
+        if next == s.len() { break }
+        i = next + 1
+        let braced = i < s.len() && s.byte(i) == '{'
+        let close = if braced { s.find_from("}", i) ?? s.len() } else { i }
+        if braced && close == s.len() {
+            out.push("$$")
+            continue
+        }
+        let start = if braced { i + 1 } else { i }
+        let n = ident_len(s, start)
+        if n == 0 {
+            out.push("$$")
+            continue
+        }
+        let name = s[start..start + n].clone()
+        let value = Vars.get(name)
+        if !braced {
+            out.push(value ?? "")
+            i = start + n
+            continue
+        }
+        let op = s[start + n..close].clone()
+        // the alternative may hold a plain $$NAME, whose closing brace is ours
+        i = close + 1
+        if op.starts_with(":") { op = op[1..].clone() }
+        if op.starts_with("+") {
+            if (value ?? "") != "" { out.push(expand(op[1..])) }
+        } else if op.starts_with("-") {
+            out.push(value ?? expand(op[1..]))
+        } else {
+            out.push(value ?? "")
+        }
+    }
+    out
+}

@@ -1,0 +1,165 @@
+/// Puts an `App` on the terminal and connects it to the workers.
+namespace dotfiles
+
+pub bundle UiHost = { terminal.HostSys, terminal.TermWakeSys, terminal.TermWakeCtlSys, pty.PtySys, std.os.Libc, std.os.ExitCleanup }
+
+/// Shows `app` until it is left.
+priv fn show(
+    mut app: App, wake: terminal.WakeChannel, inbox: std.sync.Channel<Msg>, answers: std.sync.Channel<u8>,
+    typed: std.sync.Channel<Vec<u8>>, jobs: std.sync.Channel<Job>, requests: std.sync.Channel<StatusRequest>,
+    size: std.sync.Atomic<u64>, current: std.sync.Atomic<u64>, mut q: Queues,
+) needs { Vars, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    let caps = terminal.caps_from_env()
+    flush(mut q, jobs, requests, answers, typed, current)
+    let config = tui.RunConfig { title: "dotfiles", tick_ms: 100 }
+    let rt = tui.Runtime.new<Msg>(80, 24, ui.tokens.Theme.Dark, caps, config)
+    let _ = tui.run(
+        mut rt, mut app, config, wake, inbox,
+        { mut a, mut v =>
+            fit_pane(mut a, v.height().to_u64(), v.width().to_u64(), size)
+            a.draw(mut v)
+        },
+        { mut a, move msg =>
+            let mine = Queues { jobs: [], status: [] }
+            let act = a.receive(mut mine, move msg)
+            send_replies(mut a, typed)
+            flush(mut mine, jobs, requests, answers, typed, current)
+            act
+        },
+        { mut a, ev, rx =>
+            let mine = Queues { jobs: [], status: [] }
+            let act = on_input(mut a, mut mine, ev, rx, caps.mux)
+            flush(mut mine, jobs, requests, answers, typed, current)
+            act
+        },
+    )
+}
+
+priv fn flush(
+    mut q: Queues, jobs: std.sync.Channel<Job>, requests: std.sync.Channel<StatusRequest>, answers: std.sync.Channel<u8>, typed: std.sync.Channel<Vec<u8>>,
+    current: std.sync.Atomic<u64>,
+) {
+    for k in std.mem.take(mut q.keys) { let _ = typed.try_send(k.clone()) }
+    if std.mem.take(mut q.answer) is .Some(yes) { let _ = answers.send(if yes { 1 } else { 0 }) }
+    for j in std.mem.take(mut q.jobs) { let _ = jobs.send(j.clone()) }
+    for r in std.mem.take(mut q.status) {
+        current.store(r.run, .Release)
+        let _ = requests.send(r.clone())
+    }
+}
+
+/// The pane is the window less its border, title and two lines below. The worker resizes the child to match.
+priv fn fit_pane(mut a: App, rows: u64, cols: u64, size: std.sync.Atomic<u64>) {
+    a.frame = window_frame(rows, cols)
+    let r = std.num.max(a.frame.h.saturating_sub(5), 3)
+    let c = std.num.max(a.frame.w.saturating_sub(4), 20)
+    if a.term.rows() != r || a.term.cols() != c { a.term.resize(r, c) }
+    size.store(pack_size(r, c), .Release)
+}
+
+priv fn send_replies(mut a: App, typed: std.sync.Channel<Vec<u8>>) {
+    let events: Vec<vt.Event> = []
+    a.term.drain_events(mut events)
+    for e in events { if e is .Reply(bytes) { let _ = typed.try_send(bytes.view_of().to_vec()) } }
+}
+
+priv fn on_input(mut a: App, mut q: Queues, ev: terminal.Event, rx: [u8], mux: terminal.Mux) -> tui.Action needs { std.sys.Stdio } {
+    let copy = false
+    if ev is .Mouse { kind, .. } && a.window && (kind == terminal.MOUSE_SCROLL_UP || kind == terminal.MOUSE_SCROLL_DOWN) {
+        a.term.scroll(.Delta(if kind == terminal.MOUSE_SCROLL_UP { 3 } else { -3 }))
+        return .Redraw
+    }
+    if a.window && a.typing && a.question == "" {
+        if ev is .Paste(span) {
+            let at = span.off.to_u64()
+            let text = std.text.from_utf8_lossy(rx[at..at + span.len.to_u64()])
+            q.keys.push(a.term.encode_paste(text).view_of().to_vec())
+            return .Redraw
+        }
+        let copying = if key_of(ev) is .Some(k) { is_copy(k) } else { false }
+        if !copying && typed_key(ev) is .Some(k) {
+            q.keys.push(a.term.encode_key(k, .Both).view_of().to_vec())
+            a.term.scroll(.Bottom)
+            return .Redraw
+        }
+    }
+    if ev is .Mouse { kind, button, col, row, .. } {
+        copy = a.drag(kind, button, col.to_u64(), row.to_u64())
+        if !copy { return if a.dragging || kind == terminal.MOUSE_PRESS { .Redraw } else { .None } }
+    }
+    if key_of(ev) is .Some(k) {
+        if !is_copy(k) {
+            let act = a.press(mut q, k)
+            // `None` for Ctrl-C would end the program, and only the views decide that
+            return act
+        }
+        copy = true
+    }
+    if copy && a.term.selection().is_some() {
+        std.sys.Stdio.write_out(terminal.clip_seq_for(a.term.selected_text(), mux)) ?? ()
+    }
+    .Redraw
+}
+
+/// The dashboard, or the doctor panel alone. Does not return to a caller that has work left: the workers
+/// may be in the middle of a slow check, and leaving must be immediate.
+pub fn run_app(m: Machine, look: Look, view: Screenful, solo: bool) -> u8
+    needs { Vars, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net, std.sys.Signals, std.tasks.Tasks, UiHost } {
+    let app = App.new(m, view, solo)
+    let q = Queues { jobs: [], status: [] }
+    app.refresh(mut q, if view == .Doctor { "running checks…" } else { "" })
+    let wake = terminal.WakeChannel.open()
+    let waker = wake.waker()
+    let inbox = std.sync.Channel.new<Msg>(256)
+    let answers = std.sync.Channel.new<u8>(1)
+    let typed = std.sync.Channel.new<Vec<u8>>(1024)
+    let jobs = std.sync.Channel.new<Job>(0)
+    let requests = std.sync.Channel.new<StatusRequest>(0)
+    let size = std.sync.Atomic.new(pack_size(24, 80))
+    let current = std.sync.Atomic.new<u64>(0)
+    let code: u8 = 0
+    scope {
+        let worker = fork { work(m, look, jobs, inbox, answers, typed, size, waker) }
+        let watcher = fork { watch_status(m, requests, current, inbox, waker) }
+        let second = fork { watch_status(m, requests, current, inbox, waker) }
+        let third = fork { watch_status(m, requests, current, inbox, waker) }
+        show(mut app, wake, inbox, answers, typed, jobs, requests, size, current, mut q)
+        code = if solo { app.exit_code() } else { 0 }
+        std.sys.Process.exit(code)
+        std.sync.Channel.close(jobs)
+        std.sync.Channel.close(requests)
+        std.sync.Channel.close(inbox)
+        std.tasks.Task.cancel(move worker)
+        std.tasks.Task.cancel(move watcher)
+        std.tasks.Task.cancel(move second)
+        std.tasks.Task.cancel(move third)
+    }
+    std.sync.Channel.release(move inbox)
+    std.sync.Channel.release(move answers)
+    std.sync.Channel.release(move typed)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move requests)
+    terminal.WakeChannel.close(move wake)
+    code
+}
+
+/// One picker on its own. The answer is in `app`; `accepted` is false when it was cancelled.
+pub fn run_picker(mut app: App)
+    needs { Vars, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, terminal.HostSys, terminal.TermWakeCtlSys, std.os.Libc, std.os.ExitCleanup } {
+    let wake = terminal.WakeChannel.open()
+    let inbox = std.sync.Channel.new<Msg>(1)
+    let answers = std.sync.Channel.new<u8>(1)
+    let typed = std.sync.Channel.new<Vec<u8>>(1)
+    let jobs = std.sync.Channel.new<Job>(0)
+    let requests = std.sync.Channel.new<StatusRequest>(0)
+    let size = std.sync.Atomic.new(pack_size(24, 80))
+    let current = std.sync.Atomic.new<u64>(0)
+    let q = Queues { jobs: [], status: [] }
+    show(mut app, wake, inbox, answers, typed, jobs, requests, size, current, mut q)
+    std.sync.Channel.release(move inbox)
+    std.sync.Channel.release(move answers)
+    std.sync.Channel.release(move typed)
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move requests)
+    terminal.WakeChannel.close(move wake)
+}

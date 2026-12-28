@@ -1,0 +1,77 @@
+/// Small single-purpose commands: `bun`, `edit`, `plannotator`.
+namespace dotfiles
+
+/// Makes sure bun is there, installing it when it is not: the JS globals and Pi's plugins need it, and no
+/// Arch manifest brings it. False when that failed.
+pub fn ensure_bun(m: Machine) -> bool needs { Vars, Screen, std.sys.Fs } {
+    if has_command("bun") { return true }
+    info("Installing bun...")
+    let brew = m.is_darwin() && has_command("brew")
+    let argv: Vec<str> = if brew { ["brew", "install", "oven-sh/bun/bun"] } else { ["/bin/bash", "-c", "curl -fsSL https://bun.sh/install | bash"] }
+    let _ = Screen.run(argv, "", false)
+    if !has_command("bun") && path_exists(m.in_home(".bun/bin/bun")) { Vars.prepend("PATH", m.in_home(".bun/bin")) }
+    has_command("bun")
+}
+
+/// Global JS tools that have no native package.
+pub fn bun_globals(m: Machine) -> u8 needs { Vars, Screen, std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(text) = read_file(m.package_file("bun-global.txt"))? else {
+        info("no bun-global.txt; skipping")
+        return 0
+    }
+    let packages = simple_list(text)
+    if packages.len() == 0 {
+        info("no bun globals listed")
+        return 0
+    }
+    if !ensure_bun(m) {
+        error("bun could not be installed; skipping bun globals")
+        return 1
+    }
+    info("Installing bun globals: ${joined(packages, " ")}")
+    let argv: Vec<str> = ["bun", "add", "-g"]
+    for p in packages { argv.push(p.clone()) }
+    let code = Screen.run(argv, "", false)
+    if code == 0 { success("bun globals installed") } else { warning("some bun globals failed") }
+    code
+}
+
+/// One item per line, with `#` comments allowed after it.
+pub fn simple_list(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.split("\n") {
+        let item = line[..line.find("#") ?? line.len()].trim()
+        if item != "" { out.push(item) }
+    }
+    out
+}
+
+pub fn edit(m: Machine) -> u8 needs { Vars, Screen, std.sys.Fs } {
+    let editor = Vars.get("EDITOR") ?? "nvim"
+    if !has_command(editor) {
+        error("editor '$editor' not found")
+        return 1
+    }
+    Screen.run([editor, m.root.clone()], "", true)
+}
+
+/// The binary only: its agent integrations and config are stowed.
+pub fn plannotator(m: Machine) -> u8 needs { Vars, Screen, std.sys.Fs, std.sys.Process } {
+    let dir = m.in_home(".local/bin")
+    let binary = "$dir/plannotator"
+    if path_exists(binary) {
+        let version = first_line(probe([binary, "--version"]).stdout)
+        success("Plannotator already installed (${if version == "" { "version unknown" } else { version }})")
+        Vars.prepend("PATH", dir)
+        return 0
+    }
+    info("Installing Plannotator CLI...")
+    let code = Screen.run(["/bin/bash", "-c", "curl -fsSL https://plannotator.ai/install.sh | bash -s -- --minimal --non-interactive"], "", false)
+    if code != 0 || !path_exists(binary) {
+        warning("Plannotator install failed")
+        return if code == 0 { 1 } else { code }
+    }
+    Vars.prepend("PATH", dir)
+    success("Plannotator installed")
+    0
+}

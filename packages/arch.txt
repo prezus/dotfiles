@@ -57,6 +57,9 @@ golangci-lint
 #     `dotfiles pacman` also installs this during bootstrap, before the stow
 #     step can run. Declared here so a re-run and the drift check agree.
 stow
+#     Links the CLI, which is built on each machine; `./dotfiles` installs it on
+#     the first run.
+clang
 
 # ─── Security ───────────────────────────────────────────────────────
 #     1password + 1password-cli: Omarchy's repo has them (omarchy.txt), elsewhere

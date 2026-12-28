@@ -1,0 +1,412 @@
+namespace dotfiles
+
+/// Says yes or no to every question, and keeps nothing.
+priv layer Screen.Answering(yes: bool): Screen needs { Vars, std.sys.Fs, std.sys.Process } {
+    fn log(level: Level, message: str) { let _ = (level, message.len()) }
+    fn run(argv: Vec<str>, cwd: str, keyboard: bool) -> u8 {
+        let _ = keyboard
+        probe(argv, cwd).code
+    }
+    fn confirm(question: str, yes_by_default: bool) -> bool {
+        let _ = (question.len(), yes_by_default)
+        yes
+    }
+    fn step(index: u64, total: u64, title: str) { let _ = (index, total, title.len()) }
+    fn one_terminal() -> bool { true }
+    fn paint(code: str, text: str) -> str {
+        let _ = code.len()
+        text.clone()
+    }
+}
+
+priv fn machine(d: std.r#test.TempDir, platform: Platform, distro: Distro) -> Machine {
+    let at = d.path()
+    Machine {
+        platform, distro, home: "$at/home", root: "$at/repo", skills_repo: "$at/skills",
+        skills_src: "$at/skills/skills", omarchy_path: "",
+    }
+}
+
+/// Notes every child in `$LOG` with whether it got the keyboard. Only `brew bundle install` succeeds.
+priv layer Screen.Noting: Screen needs { Vars, std.sys.Fs, std.sys.Process } {
+    fn log(level: Level, message: str) { let _ = (level, message.len()) }
+    fn run(argv: Vec<str>, cwd: str, keyboard: bool) -> u8 {
+        let _ = cwd.len()
+        let log = Vars.get("LOG") ?? ""
+        let before = read_file(log) ?? .None
+        write_file(log, "${before ?? ""}${if keyboard { "keyboard" } else { "pane" }} ${joined(argv.slice(0, 3), " ")}\n") ?? ()
+        if joined(argv, " ").contains("bundle install") { 0 } else { 1 }
+    }
+    fn confirm(question: str, yes_by_default: bool) -> bool {
+        let _ = question.len()
+        yes_by_default
+    }
+    fn step(index: u64, total: u64, title: str) { let _ = (index, total, title.len()) }
+    fn one_terminal() -> bool { true }
+    fn paint(code: str, text: str) -> str {
+        let _ = code.len()
+        text.clone()
+    }
+}
+
+/// A program in `bin/` that runs `body`.
+priv fn program(d: std.r#test.TempDir, name: str, body: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "${d.path()}/bin/$name"
+    write_file(path, "#!/bin/sh\n$body\n")?
+    set_mode(path, 493)?
+}
+
+priv fn path_of(d: std.r#test.TempDir) -> Vec<(str, str)> { [("PATH", "${d.path()}/bin:/usr/bin:/bin"), ("LOG", "${d.path()}/log")] }
+
+priv fn row(id: str, chosen: str) -> DriftRow { DriftRow { id: id.clone(), group: "", choices: [], chosen: chosen.clone() } }
+
+priv fn git_said(text: str) -> RunResult { RunResult { code: 128, stdout: "", stderr: text.clone() } }
+
+test "a failed stow puts reclaimed files back" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("cmd")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        provide { Vars.Live(path_of(d)) } { provide { Screen.Answering(false) } {
+            let m = machine(d, .Linux, .Arch)
+            write_file(m.in_repo("home/.zshrc"), "same")?
+            write_file(m.in_home(".zshrc"), "same")?
+            program(d, "stow", "[ ! -e '${m.home}/.zshrc' ] && exit 42; exit 1")?
+            assert stow(m, [])? == 42
+            assert read_file(m.in_home(".zshrc"))? == .Some("same")
+            assert std.sys.Fs.list(m.home)?.len() == 1
+        } }
+    }
+}
+
+test "merging skills keeps another provider's and removes only our stale links" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("cmd")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let m = machine(d, .Linux, .Omarchy)
+        for s in ["a", "b"] { write_file("${m.skills_src}/$s/SKILL.md", "x")? }
+        let dir = m.agents_skills()
+        write_file("$dir/a/SKILL.md", "theirs")?
+        std.sys.Fs.symlink("${m.skills_src}/gone", "$dir/gone")?
+        let r = merge_skills(dir, m.skills_src)?
+        assert r.kept == ["a"]
+        assert r.linked == ["b"]
+        assert r.pruned == ["gone"]
+        assert read_file("$dir/a/SKILL.md")? == .Some("theirs")
+    }
+}
+
+test "a real skills directory is moved aside, not replaced" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("cmd")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        provide { Vars.Live([]) } { provide { Screen.Answering(false) } {
+            write_file("${d.path()}/skills/mine", "x")?
+            place_link("${d.path()}/skills", "/target")?
+            assert link_target("${d.path()}/skills") == .Some("/target")
+            let kept = std.sys.Fs.list(d.path())?.filter { e => e.name.starts_with("skills.bak.") }
+            assert kept.len() == 1
+            assert path_exists("${d.path()}/${kept[0].name}/mine")
+        } }
+    }
+}
+
+test "declining the uninstall keeps the packages and the manifest edits" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("cmd")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        provide { Vars.Live(path_of(d)) } { provide { Screen.Answering(false) } {
+            let m = machine(d, .Darwin, .Macos)
+            program(d, "brew", "echo \"$$*\" >> \"$$LOG\"")?
+            write_file(m.package_file("bundle"), "brew \"old\", link: false\n")?
+            let rows: Vec<DriftRow> = [row("brew \"new\"", "keep"), row("brew \"bad\"", "remove"), row("brew \"old\"", "undeclare")]
+            assert apply_reconcile(m, rows)? == 0
+            assert read_file(m.package_file("bundle"))? == .Some("brew \"new\"\n")
+            assert read_file("${d.path()}/log")?.is_none()
+        } }
+    }
+}
+
+test "a failed Pi update puts the tracked pins back" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("cmd")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        provide { Vars.Live(path_of(d)) } { provide { Screen.Answering(true) } {
+            let m = machine(d, .Darwin, .Macos)
+            let text = "{\n \"packages\": [\"git:h.example/o/r@v1.0.0\"]\n}\n"
+            write_file(pi_settings_path(m), text)?
+            program(d, "git", "printf 'x\\trefs/tags/v1.1.0\\n'")?
+            program(d, "pi", "exit 3")?
+            assert pi(m, ["update", "--all"], Look { plain: true, tty: false })? == 3
+            assert read_file(pi_settings_path(m))? == .Some(text)
+        } }
+    }
+}
+
+test "Omarchy's own config keeps its lines and gets ours once" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("cmd")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        provide { Vars.Live([]) } { provide { Screen.Answering(false) } {
+            let m = machine(d, .Linux, .Omarchy)
+            let config = m.in_home(".config/ghostty/config")
+            write_file(config, "config-file = current/theme\n")?
+            assert omarchy_includes(m)? == 0
+            let once = read_file(config)?
+            assert omarchy_includes(m)? == 0
+            assert read_file(config)? == once
+            assert (once ?? "").starts_with("config-file = current/theme\n# >>> dotfiles managed ghostty >>>\n")
+        } }
+    }
+}
+
+test "only bare https servers are mirrored" {
+    let .Some(got) = parse_mcp(r#"{"mcpServers":{"ok":{"url":"https://a"},"key":{"url":"https://b","headers":{"x":"y"}},"http":{"url":"http://c"},"off":{"url":"https://d","enabled":false}}}"#) else { fail std.NotFound {} }
+    assert got.servers == [McpServer { name: "ok", url: "https://a" }]
+    assert joined(got.refused.map { r => r.name.clone() }, " ") == "key http off"
+}
+
+test "tags compare as numbers and skip prereleases" {
+    assert newest_tag("a\trefs/tags/v1.9.0\nb\trefs/tags/v1.10.0\nc\trefs/tags/v2.0.0-rc\n") == .Some("v1.10.0")
+}
+
+test "a scoped npm name is not a version" {
+    let .Some(p) = parse_pi_source("npm:@scope/name") else { fail std.NotFound {} }
+    assert p.name == "@scope/name" && p.pin.is_none()
+}
+
+test "an unreachable network is not a deleted repo" {
+    assert remote_state(git_said("fatal: Could not resolve host: github.com")) == .Unknown
+    assert remote_state(git_said("remote: Repository not found.")) == .Gone
+}
+
+test "a bundle is compared without options, comments and editor extensions" {
+    let text = "# x\nvscode \"a.b\"\ntap \"a/b\", trusted: true\nbrew \"jq\"\nbrew \"jq\"\n"
+    assert normalize_bundle(text) == ["brew \"jq\"", "tap \"a/b\""]
+}
+
+test "a line that only looks like an entry is not one" {
+    assert parse_entry("brewery \"x\"").is_none()
+    assert parse_entry("brew \"x\" extra").is_none()
+    let .Some(e) = parse_entry("  tap \"a/b\", trusted: true") else { fail std.NotFound {} }
+    assert e.kind == "tap" && e.name == "a/b"
+}
+
+test "ignore patterns are globs, not regular expressions" {
+    assert glob_matches("brew \"python@*\"", "brew \"python@3.14\"")
+    assert !glob_matches("brew \"a.c\"", "brew \"abc\"")
+    assert glob_matches("cask \"font-?\"", "cask \"font-x\"")
+}
+
+test "login shells come from the right field" {
+    assert passwd_shell("me:x:1000:1000::/home/me:/usr/bin/fish\n") == .Some("/usr/bin/fish")
+    assert dscl_shell("UserShell: /bin/zsh\n") == .Some("/bin/zsh")
+}
+
+test "yes is only yes when it is typed" {
+    assert !read_answer(.None, false)
+    assert read_answer(.Some("Y\n"), false)
+    assert !read_answer(.Some("sure\n"), true)
+}
+
+test "PowerShell modules another one needs are not untracked" {
+    let have: Vec<PwshModule> = [
+        PwshModule { name: "graph", versions: ["1"], needed: ["Core"] },
+        PwshModule { name: "Core", versions: ["1"], needed: [] },
+        PwshModule { name: "Extra", versions: ["1"], needed: [] },
+    ]
+    let r = pwsh_drift(["Graph", "Gone"], have)
+    assert r.missing == ["Gone"]
+    assert r.untracked == ["Extra"]
+}
+
+test "init runs stow before what needs its files" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("cmd")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let ids = init_steps(machine(d, .Linux, .Omarchy)).map { s => s.id.clone() }
+        assert ids[0] == "pacman"
+        assert joined(ids, " ").contains("stow git-hooks mise pi mcp ssh fish skills omarchy-includes")
+    }
+}
+
+test "reclaimed files that stow ignores come back" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("cmd")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        provide { Vars.Live(path_of(d)) } { provide { Screen.Answering(false) } {
+            let m = machine(d, .Linux, .Arch)
+            for f in [".gitignore", "normal"] {
+                write_file(m.in_repo("home/$f"), "same")?
+                write_file(m.in_home(f), "same")?
+            }
+            program(d, "stow", "ln -s ../repo/home/normal '${m.home}/normal'")?
+            assert stow(m, [])? == 0
+            assert read_file(m.in_home(".gitignore"))? == .Some("same")
+            assert link_target(m.in_home("normal")) == .Some("../repo/home/normal")
+        } }
+    }
+}
+
+test "restoring never replaces what stow put there, and keeps the original" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("cmd")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        provide { Vars.Live(path_of(d)) } { provide { Screen.Answering(false) } {
+            let m = machine(d, .Linux, .Arch)
+            write_file(m.in_repo("home/taken"), "same")?
+            write_file(m.in_home("taken"), "same")?
+            program(d, "stow", "ln -s missing '${m.home}/taken'; exit 42")?
+            assert stow(m, [])? == 42
+            assert link_target(m.in_home("taken")) == .Some("missing")
+            let kept = std.sys.Fs.list(m.home)?.filter { e => e.name.starts_with(".dotfiles-reclaim-") }
+            assert kept.len() == 1
+            assert read_file("${m.home}/${kept[0].name}/0")? == .Some("same")
+        } }
+    }
+}
+
+test "only our own broken links are offered for deletion" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("cmd")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        provide { Vars.Live([]) } { provide { Screen.Answering(false) } {
+            let m = machine(d, .Linux, .Arch)
+            write_file(m.in_repo("home/.config/app/x"), "x")?
+            write_file(m.in_home(".config/app/keep"), "x")?
+            std.sys.Fs.symlink("../../../repo/home/.config/app/gone", m.in_home(".config/app/gone"))?
+            std.sys.Fs.symlink("/opt/other/missing", m.in_home(".config/app/foreign"))?
+            std.sys.Fs.make_dir_all(m.in_home(".claude"))?
+            std.sys.Fs.symlink("/opt/other/skills", m.claude_skills())?
+            let ours = broken_links(m).filter { l => is_our_link(m, l) }
+            assert broken_links(m).len() == 3
+            assert ours == [m.in_home(".config/app/gone")]
+            // into the repo, but not where stow would have pointed it
+            std.sys.Fs.symlink("../../../repo/config/removed", m.in_home(".config/app/custom"))?
+            assert !is_our_link(m, m.in_home(".config/app/custom"))
+            // the right place, but stow never makes absolute links
+            std.sys.Fs.symlink(m.in_repo("home/.config/app/abs"), m.in_home(".config/app/abs"))?
+            assert !is_our_link(m, m.in_home(".config/app/abs"))
+        } }
+    }
+}
+
+test "a folder whose name starts like ours is another provider's" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("cmd")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        provide { Vars.Live([]) } { provide { Screen.Answering(false) } {
+            let m = machine(d, .Linux, .Omarchy)
+            write_file("${m.skills_src}/a/SKILL.md", "x")?
+            std.sys.Fs.make_dir_all(m.agents_skills())?
+            std.sys.Fs.symlink("${m.skills_src}-other/plugin", "${m.agents_skills()}/plugin")?
+            let r = merge_skills(m.agents_skills(), m.skills_src)?
+            assert r.kept == ["plugin"] && r.pruned.len() == 0
+            // someone's own name for one of our skills
+            std.sys.Fs.symlink("${m.skills_src}/a", "${m.agents_skills()}/my-a")?
+            assert merge_skills(m.agents_skills(), m.skills_src)?.pruned.len() == 0
+        } }
+    }
+}
+
+test "a needed step stops the rest, and any other failure does not" {
+    provide { std.sys.Host, Vars.Live([]) } { provide { Screen.Answering(false) } {
+        let steps: Vec<Step> = [Step { id: "a", title: "A" }, Step { id: "b", title: "B", needed: true }, Step { id: "c", title: "C" }]
+        let r = run_steps(steps, true) { _ => StepOutcome { ok: false } }
+        assert r.incomplete == ["A"]
+        assert r.stopped_at == .Some("B")
+        assert r.skipped == ["C"]
+    } }
+}
+
+test "the install that may ask for a password gets the keyboard, the check does not" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let d = std.r#test.TempDir.with_prefix("cmd")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        provide { Vars.Live(path_of(d)) } { provide { Screen.Noting } {
+            let m = machine(d, .Darwin, .Macos)
+            write_file(m.package_file("bundle"), "cask \"zed\"\nbrew \"jq\"\n")?
+            assert install_packages(m)?.detail == "installed 2 package entries"
+            assert read_file("${d.path()}/log")? == .Some("pane brew bundle check\nkeyboard brew bundle install\n")
+        } }
+    }
+}
+
+test "only casks Bundle calls pending are named" {
+    let said = "→ Cask zed needs to be installed or updated.\n→ Formula jq needs to be installed or updated.\nCask x is fine\n"
+    assert casks_to_install(said) == ["zed"]
+}
+
+test "an empty checkout override means the shim's checkout" {
+    provide { std.sys.Host } {
+        provide { Vars.Live([("DOTFILES_DIR", ""), ("HOME", "/h")]) } { assert Machine.detect("/the/checkout")?.root == "/the/checkout" }
+        provide { Vars.Live([("DOTFILES_DIR", "/other"), ("HOME", "/h")]) } { assert Machine.detect("/the/checkout")?.root == "/other" }
+    }
+}
+
+test "a restored link and a private file keep what they were" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("cmd")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        provide { Vars.Live(path_of(d)) } { provide { Screen.Answering(false) } {
+            let m = machine(d, .Linux, .Arch)
+            for f in ["file", "link"] { write_file(m.in_repo("home/$f"), "same")? }
+            write_file("${d.path()}/provider", "same")?
+            write_file(m.in_home("file"), "same")?
+            set_mode(m.in_home("file"), 384)?
+            std.sys.Fs.symlink("../provider", m.in_home("link"))?
+            program(d, "stow", "exit 42")?
+            assert stow(m, [])? == 42
+            assert link_target(m.in_home("link")) == .Some("../provider")
+            let .Some(st) = entry_at(m.in_home("file")) else { fail std.NotFound {} }
+            assert (st.mode & 511) == 384
+        } }
+    }
+}
+
+test "tap remotes come from the bundle, else GitHub's naming" {
+    assert tap_remote("tap \"a/b\", \"https://x.example/b.git\"") == "https://x.example/b.git"
+    assert tap_remote("tap \"a/b\", trusted: true") == "https://github.com/a/homebrew-b"
+}
+
+test "a vendor record with a field missing is unreadable, not half read" {
+    assert vendors("{\"vendors\":[{\"source\":\"s\",\"pinnedCommit\":\"0123456789ab\"}]}").is_none()
+    let .Some(v) = vendors("{\"vendors\":[{\"source\":\"s\",\"pinnedCommit\":\"0123456789ab\",\"vendoredOn\":\"d\"}]}") else { fail std.NotFound {} }
+    assert v[0].commit == "0123456789"
+}
+
+test "Pi plugins install into their own directory with its own package.json" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("cmd")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        provide { Vars.Live(path_of(d)) } { provide { Screen.Answering(false) } {
+            let m = machine(d, .Darwin, .Macos)
+            write_file(pi_settings_path(m), "{\"packages\":[\"npm:@s/p@1.2.3\"]}")?
+            program(d, "bun", "pwd >> \"$$LOG\"; echo \"$$*\" >> \"$$LOG\"")?
+            // bun says it worked, but nothing was installed
+            assert pi(m, ["install"], Look { plain: true, tty: false })? == 1
+            let dir = "${m.home}/.pi/agent/npm"
+            assert read_file("$dir/package.json")? == .Some("{\n  \"private\": true\n}\n")
+            let log = read_file("${d.path()}/log")? ?? ""
+            assert log.contains("/home/.pi/agent/npm\n")
+            assert log.contains("add --exact @s/p@1.2.3\n")
+        } }
+    }
+}
+
+test "a config with unpaired markers is not touched by either writer" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("cmd")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        provide { Vars.Live([]) } { provide { Screen.Answering(false) } {
+            let m = machine(d, .Linux, .Omarchy)
+            let ssh_text = "# >>> dotfiles managed ssh >>>\nHost mine\n"
+            let ghostty = "current/theme\n# <<< dotfiles managed ghostty <<<\n"
+            write_file(m.in_home(".ssh/config"), ssh_text)?
+            write_file(m.in_home(".config/ghostty/config"), ghostty)?
+            assert ssh(m)? == 1
+            assert omarchy_includes(m)? == 1
+            assert read_file(m.in_home(".ssh/config"))? == .Some(ssh_text)
+            assert read_file(m.in_home(".config/ghostty/config"))? == .Some(ghostty)
+        } }
+    }
+}

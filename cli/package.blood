@@ -1,0 +1,16 @@
+/// The `dotfiles` CLI. `../dotfiles` installs the compiler named here and builds `dotfiles.main`.
+Package {
+    name: "dotfiles"
+    version: "2.0.0"
+    entry: "dotfiles.main"
+    toolchain: "0.0.25"
+    // No C symbols of its own: `main` provides the terminal and PTY layers, which call C.
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "vt", source: .Blood },
+        Dep { name: "regex", source: .Blood },
+        Dep { name: "pty", source: .Blood, allow_ffi: true },
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true },
+    ]
+    grants: [Grant { via: ["tui", "terminal"], caps: [.Env], allow_ffi: true }]
+}

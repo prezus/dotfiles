@@ -1,0 +1,91 @@
+/// Where output goes and who owns the terminal. Commands talk to this service, so the same command
+/// prints lines from a shell and draws into the dashboard's pane.
+namespace dotfiles
+
+@derive(Copy, Eq)
+pub enum Level { Header, Ok, Warn, Error, Info, Raw }
+
+pub shareable service Screen {
+    fn log(level: Level, message: str);
+    /// Runs `argv` with its output visible. `keyboard` children (sudo, chsh, $$EDITOR) get the real terminal.
+    fn run(argv: Vec<str>, cwd: str, keyboard: bool) -> u8;
+    /// Asks a yes/no question. Without a keyboard, or when the read fails, the answer is `yes_by_default`.
+    fn confirm(question: str, yes_by_default: bool) -> bool;
+    /// Step `index` (from 0) of `total` has started. The dashboard shows it in its status bar.
+    fn step(index: u64, total: u64, title: str);
+    /// Whether all children share one terminal, so that one sudo ticket serves them.
+    fn one_terminal() -> bool;
+    /// `text` in an SGR colour, or plain where colour is off.
+    fn paint(code: str, text: str) -> str;
+}
+
+/// `typed` is `None` when nothing could be read.
+pub fn read_answer(typed: Option<str>, yes_by_default: bool) -> bool {
+    let answer = std.text.lower((typed ?? "").trim())
+    if answer == "" { yes_by_default } else { answer == "y" || answer == "yes" }
+}
+
+/// The question itself, on the real terminal.
+pub fn ask(question: str, yes_by_default: bool) -> bool needs { std.sys.Stdio } {
+    if !std.sys.Stdio.is_tty(0) { return yes_by_default }
+    std.sys.Stdio.write_out("$question${if yes_by_default { " [Y/n]: " } else { " [y/N]: " }}") ?? ()
+    let typed = std.bytes.Bytes.new()
+    let got = std.sys.Stdio.read_in_max(mut typed, 64) ?? 0
+    read_answer(if got == 0 { .None } else { .Some(typed.to_str() ?? "") }, yes_by_default)
+}
+
+pub fn header(s: str) needs { Screen } { Screen.log(.Header, s) }
+pub fn success(s: str) needs { Screen } { Screen.log(.Ok, s) }
+pub fn warning(s: str) needs { Screen } { Screen.log(.Warn, s) }
+pub fn error(s: str) needs { Screen } { Screen.log(.Error, s) }
+pub fn info(s: str) needs { Screen } { Screen.log(.Info, s) }
+pub fn raw(s: str) needs { Screen } { Screen.log(.Raw, s) }
+
+/// `plain` forbids colour and full-screen views; `tty` is whether stdout is a terminal.
+@derive(Copy)
+pub struct Look { plain: bool, tty: bool }
+
+pub fn Look.detect(args: Vec<str>) -> Look needs { Vars, std.sys.Stdio } {
+    let forced = (Vars.get("FORCE_COLOR") ?? "") == "1"
+    let plain = !forced && (Vars.get("NO_COLOR").is_some() || (Vars.get("TERM") ?? "") == "dumb"
+        || Vars.get("CI").is_some() || args.contains("--plain"))
+    Look { plain, tty: std.sys.Stdio.is_tty(1) }
+}
+
+pub fn Look.interactive(l: Look) -> bool { l.tty && !l.plain }
+
+pub fn Look.sgr(l: Look, code: str) -> str { if l.interactive() { "\x1b[${code}m" } else { "" } }
+
+pub fn format_log(l: Look, level: Level, m: str) -> str {
+    let r = l.sgr("0")
+    match level {
+        .Header => "\n${l.sgr("1")}${l.sgr("0;34")}==>$r ${l.sgr("1")}$m$r",
+        .Ok => "${l.sgr("0;32")}✓$r $m",
+        .Warn => "${l.sgr("0;33")}⚠$r $m",
+        .Error => "${l.sgr("0;31")}✗$r $m",
+        .Info => "${l.sgr("0;36")}ℹ$r $m",
+        .Raw => m.clone(),
+    }
+}
+
+pub layer Screen.Plain(move look: Look): Screen needs { Vars, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    fn log(level: Level, message: str) {
+        let line = format_log(look, level, message)
+        if level == .Error { std.sys.Stdio.eprintln(line) } else { std.sys.Stdio.write_out("$line\n") ?? () }
+    }
+
+    fn run(argv: Vec<str>, cwd: str, keyboard: bool) -> u8 {
+        let _ = keyboard
+        run_inherited(argv, cwd)
+    }
+
+    fn confirm(question: str, yes_by_default: bool) -> bool { ask(question, yes_by_default) }
+
+    fn step(index: u64, total: u64, title: str) {
+        let _ = (index, total, title.len())
+    }
+
+    fn one_terminal() -> bool { true }
+
+    fn paint(code: str, text: str) -> str { "${look.sgr(code)}$text${look.sgr("0")}" }
+}

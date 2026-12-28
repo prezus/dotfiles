@@ -1,0 +1,377 @@
+/// `dotfiles keys`: see what the keyboard really sends, record it, and compare two machines.
+///
+/// The browser sees what applications see. `--raw` reads the Linux input device below the compositor, where a
+/// chord Hyprland takes for itself is still visible.
+namespace dotfiles
+
+priv fn flag_value(args: Vec<str>, flag: str) -> Option<str> {
+    for a in args { if a.starts_with("$flag=") { return .Some(a[flag.len() + 1..].clone()) } }
+    .None
+}
+
+priv fn profile_path(m: Machine, name: str) -> str {
+    if name.contains("/") { name.clone() } else { m.in_repo("keymaps/$name.json") }
+}
+
+pub struct KeysOptions { raw: bool, record: Option<str>, port: u16, device: Option<str>, group: Option<str>, open: bool }
+
+pub fn keys(m: Machine, args: Vec<str>) -> u8
+    needs { Vars, Screen, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Signals } fails { std.sys.IoError } {
+    let names = args.filter { a => !a.starts_with("--") }
+    let sub = if args.len() > 0 && !args[0].starts_with("--") { args[0].clone() } else { "" }
+    let o = KeysOptions {
+        raw: args.contains("--raw"),
+        record: .None,
+        // 0 lets the system pick a free port
+        port: (std.num.parse_u64(flag_value(args, "--port") ?? "0") ?? 0).to_u16(),
+        device: flag_value(args, "--device"),
+        group: flag_value(args, "--group"),
+        open: !args.contains("--no-open"),
+    }
+    match sub {
+        "" => serve_keys(m, o)?,
+        "devices" => {
+            if m.is_darwin() {
+                info("evdev devices are Linux-only")
+                return 0
+            }
+            let found = list_keyboards()
+            if found.len() == 0 { warning("no keyboards found under /dev/input/by-id") }
+            for k in found {
+                raw("  ${k.name}")
+                raw("    ${k.path}")
+            }
+            0
+        },
+        "record" => {
+            if names.len() < 2 {
+                let groups: Vec<str> = []
+                for a in key_actions() { add_new(mut groups, a.group) }
+                error("usage: dotfiles keys record <machine-name> [--group=<${joined(groups, "|")}>]")
+                return 1
+            }
+            o.record = .Some(names[1].clone())
+            serve_keys(m, o)?
+        },
+        "diff" => {
+            if names.len() < 3 {
+                error("usage: dotfiles keys diff <machine-a> <machine-b>")
+                return 1
+            }
+            diff_keys(m, names[1], names[2])?
+        },
+        _ => {
+            error("usage: dotfiles keys [devices|record <name>|diff <a> <b>] [--raw]")
+            1
+        },
+    }
+}
+
+/// `None` after saying what is wrong with it.
+priv fn read_profile(m: Machine, name: str) -> Option<KeyProfile> needs { Screen, std.sys.Fs } fails { std.sys.IoError } {
+    let path = profile_path(m, name)
+    let .Some(text) = read_file(path)? else {
+        error("no profile at $path")
+        return .None
+    }
+    let got: Option<KeyProfile> = try { .Some(std.json.decode<KeyProfile>(text)?) } catch { std.json.Bad { .. } => .None }
+    if got is .Some(p) && (p.platform == "darwin" || p.platform == "linux") { return .Some(p.clone()) }
+    error("$path is not a keymap profile")
+    .None
+}
+
+priv fn platform_named(name: str) -> Platform { if name == "darwin" { .Darwin } else { .Linux } }
+
+priv fn diff_keys(m: Machine, left: str, right: str) -> u8 needs { Vars, Screen, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let .Some(a) = read_profile(m, left)? else { return 1 }
+    let .Some(b) = read_profile(m, right)? else { return 1 }
+    let rows = diff_profiles(a, b)
+    let width: u64 = 0
+    for r in rows { width = std.num.max(width, char_count(r.prompt) + 2) }
+    let differing: u64 = 0
+    let compared: u64 = 0
+    for r in rows {
+        if r.left.is_none() && r.right.is_none() { continue }
+        compared += 1
+        let same = r.left == r.right
+        if !same { differing += 1 }
+        let l = if r.left is .Some(c) { describe_chord(c, platform_named(a.platform)) } else { "—" }
+        let x = if r.right is .Some(c) { describe_chord(c, platform_named(b.platform)) } else { "—" }
+        raw("  ${Screen.paint(if same { "0;32" } else { "0;31" }, if same { "=" } else { "≠" })} ${pad_end(r.prompt, width)}${pad_end(l, 14)}$x")
+    }
+    raw("")
+    let head = "${a.machine} (${a.platform}) vs ${b.machine} (${b.platform})"
+    if differing == 0 {
+        success("$head — no differences")
+    } else {
+        warning("$head — ${Screen.paint("0;33", "$differing")} of $compared differ")
+    }
+    0
+}
+
+priv fn say_device_error(e: std.sys.IoError) needs { Screen } {
+    error("$e")
+    if e.kind is .Denied { raw("  /dev/input is owned by group `input` — check membership: id -nG") }
+}
+
+/// The device to read, opened so that reading never waits.
+priv fn open_device(o: KeysOptions) -> Option<std.os.Fd> needs { Screen, std.sys.Fs } {
+    let path = o.device.clone() ?? ""
+    if path == "" {
+        let found = list_keyboards()
+        if found.len() == 0 {
+            error("no keyboard found under /dev/input/by-id")
+            return .None
+        }
+        if found.len() > 1 {
+            info("${found.len()} keyboards found; reading ${found[0].name}")
+            raw("  --device=<path> to choose another, `dotfiles keys devices` to list them")
+        }
+        path = found[0].path.clone()
+    }
+    let got = try std.sys.Fs.open(path, .ReadNonBlock)
+    match move got {
+        .Ok(fd) => {
+            info("reading $path")
+            .Some(move fd)
+        },
+        .Err(e) => {
+            say_device_error(e)
+            .None
+        },
+    }
+}
+
+priv struct Visitor { fd: i32, rx: std.bytes.Bytes, live: bool, gone: bool }
+
+const MAX_REQUEST: u64 = 262_144
+
+/// Serves the page until Ctrl-C, or until a capture arrives.
+priv fn serve_keys(m: Machine, o: KeysOptions) -> u8
+    needs { Vars, Screen, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, std.sys.Signals } fails { std.sys.IoError } {
+    if o.raw && m.is_darwin() {
+        error("--raw is Linux-only (macOS needs a CGEventTap; not built yet)")
+        return 1
+    }
+    let device: i32 = -1
+    if o.raw {
+        let opened = open_device(o)
+        match move opened {
+            .Some(fd) => { device = std.os.into_raw(move fd) },
+            .None => return 1,
+        }
+    } else {
+        info("reading browser key events")
+    }
+    defer { if device >= 0 { std.sys.Fs.close_quiet(std.os.from_raw(device)) } }
+
+    // this machine only: raw mode streams what is typed
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_octets([127, 0, 0, 1]), o.port), .{})?
+    defer { std.sys.Net.close(move listener) ?? () }
+    std.sys.Net.set_nonblocking(listener, true)?
+    let port = std.sys.Net.local_port(listener)?
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { std.sys.Signals.close(move signals) ?? () }
+
+    let query = if o.record.is_none() { "" } else if o.group is .Some(g) { "?record=1&group=$g" } else { "?record=1" }
+    let url = "http://localhost:$port/$query"
+    raw("  $url")
+    raw("  ctrl-c to stop")
+    if o.open {
+        // In the background: some openers stay until the browser has loaded the page, which is served below.
+        let opener = if m.is_darwin() { "open" } else { "xdg-open" }
+        if has_command(opener) {
+            let _ = probe(["/bin/sh", "-c", "\"$$@\" >/dev/null 2>&1 &", "sh", opener, url.clone()])
+        } else {
+            warning("could not launch a browser — open $url yourself")
+        }
+    }
+
+    let visitors: Vec<Visitor> = []
+    defer { for i in 0..visitors.len() { if !visitors[i].gone { hang_up(visitors[i].fd) } } }
+    let decoder = KeyDecoder {}
+    loop {
+        if std.sys.Signals.try_recv(signals)?.is_some() { return 0 }
+        let idle = true
+        let came = try std.sys.Net.accept_nonblocking(listener)
+        if move came is .Ok(fd) {
+            idle = false
+            std.sys.Net.set_nonblocking(fd, true) ?? ()
+            visitors.push(Visitor { fd: std.os.into_raw(move fd), rx: std.bytes.Bytes.new(), live: false, gone: false })
+        }
+        for x in mut visitors {
+            if !hear(mut x) { continue }
+            idle = false
+            if x.live { continue }
+            let .Some(r) = parse_request(x.rx.view_of()) else { continue }
+            if r.path == "/record" && r.method == "POST" && r.trusted(port) && o.record is .Some(name) {
+                let code = store_capture(m, name, r.body)?
+                reply(mut x, "200 OK", "text/plain", "ok")
+                return code
+            }
+            answer(mut x, r, keys_page(o.raw, m.platform), port, o.raw)
+        }
+        if device >= 0 {
+            let buf = std.bytes.Bytes.new()
+            let fd = std.os.from_raw(device)
+            let got = try std.sys.Fs.read_some(fd, mut buf)
+            let _ = std.os.into_raw(move fd)
+            match got {
+                .Ok(n) => if n > 0 {
+                    idle = false
+                    for p in decoder.feed(buf.view_of()) {
+                        let line = "{\"code\":\"${p.code}\",\"phase\":\"${p.phase}\",\"chord\":\"${p.chord}\",\"source\":\"evdev\"}"
+                        for x in mut visitors { if x.live { say(mut x, ws_text(line)) } }
+                    }
+                },
+                .Err(e) => if !(e.kind is .WouldBlock) {
+                    say_device_error(e)
+                    return 1
+                },
+            }
+        }
+        visitors.retain { x => !x.gone }
+        if idle { std.sys.Clock.sleep(std.time.millis(10)) }
+    }
+}
+
+priv fn hang_up(raw_fd: i32) needs { std.sys.Net } { std.sys.Net.close(std.os.from_raw(raw_fd)) ?? () }
+
+/// Reads what has arrived. True when there was something.
+priv fn hear(mut x: Visitor) -> bool needs { std.sys.Net } {
+    if x.gone { return false }
+    let fd = std.os.from_raw(x.fd)
+    let got = try std.sys.Net.recv_upto(fd, mut x.rx, 65_536)
+    let _ = std.os.into_raw(move fd)
+    match got {
+        .Ok(n) => {
+            // The page never sends over the socket, so whatever arrives there is only its goodbye.
+            if n == 0 || x.rx.len() > MAX_REQUEST || (x.live && x.rx.byte(0) == 0x88) {
+                hang_up(x.fd)
+                x.gone = true
+                return false
+            }
+            if x.live { x.rx.clear() }
+            true
+        },
+        .Err(e) => {
+            if !(e.kind is .WouldBlock) {
+                hang_up(x.fd)
+                x.gone = true
+            }
+            false
+        },
+    }
+}
+
+priv fn say(mut x: Visitor, bytes: std.bytes.Bytes) needs { std.sys.Net } {
+    if x.gone { return }
+    let fd = std.os.from_raw(x.fd)
+    // Never waits. The page fits the socket's buffer, and a client that stops reading its key presses until
+    // the buffer is full is dropped, because one loop serves them all and watches for Ctrl-C.
+    let sent = (try std.sys.Net.send(fd, bytes.view_of())).is_ok()
+    let _ = std.os.into_raw(move fd)
+    if !sent {
+        hang_up(x.fd)
+        x.gone = true
+    }
+}
+
+priv fn reply(mut x: Visitor, status: str, kind: str, body: str) needs { std.sys.Net } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 $status\r\ncontent-type: $kind\r\ncontent-length: ${body.len()}\r\nconnection: close\r\n\r\n$body")
+    say(mut x, out)
+    if !x.gone { hang_up(x.fd) }
+    x.gone = true
+}
+
+priv fn answer(mut x: Visitor, r: Request, page: str, port: u16, raw_mode: bool) needs { std.sys.Net } {
+    if r.path == "/record" { return reply(mut x, "403 Forbidden", "text/plain", "not recorded") }
+    if r.path != "/ws" { return reply(mut x, "200 OK", "text/html; charset=utf-8", page) }
+    // Any web page can open a socket to localhost, and this one carries key presses.
+    if !raw_mode || r.key == "" || !r.trusted(port) { return reply(mut x, "403 Forbidden", "text/plain", "no") }
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\nsec-websocket-accept: ${ws_accept(r.key)}\r\n\r\n")
+    say(mut x, out)
+    x.rx.clear()
+    x.live = true
+}
+
+pub struct Request { method: str, path: str, host: str, origin: str, key: str, body: str }
+
+/// From our own page, asked for by one of this machine's own names.
+pub fn Request.trusted(r: Request, port: u16) -> bool {
+    let ours = r.host == "localhost:$port" || r.host == "127.0.0.1:$port"
+    ours && r.origin == "http://${r.host}"
+}
+
+/// `None` until the whole request has arrived.
+pub fn parse_request(bytes: [u8]) -> Option<Request> {
+    let text = std.text.from_utf8_lossy(bytes)
+    let .Ok(end) = try text.find("\r\n\r\n") else { return .None }
+    let lines = text[..end].clone().split("\r\n")
+    let first = lines[0].split(" ")
+    if first.len() < 2 { return .None }
+    let r = Request { method: first[0].clone(), path: first[1].split("?")[0].clone(), host: "", origin: "", key: "", body: "" }
+    let want: u64 = 0
+    for i in 1..lines.len() {
+        let at = lines[i].find(":") ?? 0
+        let value = lines[i][at + 1..].trim()
+        match std.text.lower(lines[i][..at]) {
+            "host" => { r.host = value },
+            "origin" => { r.origin = value },
+            "sec-websocket-key" => { r.key = value },
+            "content-length" => { want = std.num.parse_u64(value) ?? 0 },
+            _ => (),
+        }
+    }
+    // the body is counted in bytes, which the lossy text may not keep
+    let head = std.bytes.of_str(text[..end + 4]).len()
+    if bytes.len() < head || bytes.len() - head < want { return .None }
+    r.body = std.text.from_utf8_lossy(bytes[head..head + want])
+    .Some(r)
+}
+
+pub fn ws_accept(key: str) -> str {
+    let digest = std.crypto.sha1("${key}258EAFA5-E914-47DA-95CA-C5AB0DC85B11")
+    std.enc.base64_str(digest, .Standard)
+}
+
+/// One unmasked text frame.
+pub fn ws_text(s: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x81)
+    if s.len() < 126 {
+        out.push_byte(s.len().to_u8())
+    } else {
+        out.push_byte(126)
+        out.push_u16_be(s.len().to_u16())
+    }
+    out.push_str(s)
+    out
+}
+
+/// Stores what the page collected. The exit code says whether it could be read.
+priv fn store_capture(m: Machine, name: str, body: str) -> u8 needs { Screen, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let entries = try { std.json.decode<Vec<KeyEntry>>(body)? } catch {
+        std.json.Bad { .. } => {
+            error("the browser sent a capture this version cannot read")
+            return 1
+        },
+    }
+    let count = entries.len()
+    let p = KeyProfile { machine: name.clone(), platform: m.platform.name(), capturedAt: iso_time(std.sys.Clock.wall().ns), entries }
+    let path = m.in_repo("keymaps/$name.json")
+    write_file(path, "${std.json.format_pretty(std.json.encode(p)) ?? ""}\n")?
+    success("captured $count actions → $path")
+    raw("  compare with: dotfiles keys diff $name <other>")
+    0
+}
+
+/// `2026-01-31T09:05:00.123Z`, always with milliseconds.
+pub fn iso_time(ns: i64) -> str {
+    let ms = ns / 1_000_000 % 1000
+    let whole = std.time.format_rfc3339(std.time.Timestamp { ns: ns - ns % 1_000_000_000 })
+    let digits = "${1000 + ms}"
+    "${whole[..whole.len() - 1]}.${digits[1..]}Z"
+}

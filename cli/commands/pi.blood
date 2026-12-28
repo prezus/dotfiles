@@ -1,0 +1,364 @@
+/// `dotfiles pi`: install and deliberately update the Pi packages pinned in the stowed settings file.
+///
+/// npm packages are installed with bun. Pi clones the git ones itself, so this pins, checks, and asks Pi
+/// to reconcile. A package's version is its npm version or its git ref.
+namespace dotfiles
+
+pub struct PiPackage {
+    source: str,
+    git: bool,
+    /// An npm name, or `host/owner/repo`, which is also the clone's path under Pi's git directory.
+    name: str,
+    pin: Option<str>,
+}
+
+const EXACT_VERSION: str = "^\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$"
+/// What Pi treats as pinned: a full commit or a release tag, never a branch.
+const PINNED_REF: str = "^(?:[0-9a-f]{40}|v?\\d+\\.\\d+\\.\\d+(?:-[0-9A-Za-z.-]+)?)$"
+
+priv fn last_at(s: str) -> u64 { std.text.rfind(s, "@") ?? 0 }
+
+pub fn parse_pi_source(source: str) -> Option<PiPackage> {
+    if source.starts_with("npm:") {
+        let spec = source[4..].clone()
+        let at = last_at(spec)
+        // an `@` at the start is a scope, not a version
+        let name = if at > 0 { spec[..at].clone() } else { spec.clone() }
+        let pin: Option<str> = if at > 0 { .Some(spec[at + 1..].clone()) } else { .None }
+        if name == "" || (pin ?? "x") == "" { return .None }
+        return .Some(PiPackage { source: source.clone(), git: false, name, pin })
+    }
+    if source.starts_with("git:") {
+        let spec = source[4..].clone()
+        let at = last_at(spec)
+        let has_ref = at > (std.text.rfind(spec, "/") ?? 0) && at > 0
+        let name = if has_ref { spec[..at].clone() } else { spec.clone() }
+        let pin: Option<str> = if has_ref { .Some(spec[at + 1..].clone()) } else { .None }
+        if name.split("/").filter({ p => p != "" }).len() != 3 || (pin ?? "x") == "" { return .None }
+        return .Some(PiPackage { source: source.clone(), git: true, name, pin })
+    }
+    .None
+}
+
+pub struct PiSettings { text: str, npm: Vec<PiPackage>, git: Vec<PiPackage> }
+
+@derive(Eq)
+pub struct BadPiSettings { why: str }
+
+pub fn parse_pi_settings(text: str) -> PiSettings fails { BadPiSettings } {
+    let bad = "Pi settings do not match the managed format"
+    let v = json(text) ?? fail BadPiSettings { why: bad }
+    for key in ["lastChangelogVersion", "theme", "defaultProvider", "defaultModel", "defaultThinkingLevel"] {
+        if json_field(v, key) is .Some(x) && !x.is_str() { fail BadPiSettings { why: bad } }
+    }
+    if json_field(v, "quietStartup") is .Some(x) && !x.is_bool() { fail BadPiSettings { why: bad } }
+    if json_field(v, "npmCommand") is .Some(x) && json_texts(x).is_none() { fail BadPiSettings { why: bad } }
+    let sources = json_texts(json_field(v, "packages") ?? .Null) ?? fail BadPiSettings { why: bad }
+    let out = PiSettings { text: text.clone(), npm: [], git: [] }
+    for s in sources {
+        let p = parse_pi_source(s) ?? fail BadPiSettings { why: "dotfiles pi supports npm: and git:host/owner/repo packages only: $s" }
+        if p.git { out.git.push(p) } else { out.npm.push(p) }
+    }
+    out
+}
+
+pub fn pi_settings_path(m: Machine) -> str { m.in_home_dir(".pi/agent/settings.json") }
+
+pub fn read_pi_settings(m: Machine) -> PiSettings needs { std.sys.Fs } fails { BadPiSettings } {
+    let path = pi_settings_path(m)
+    let text = try { read_file(path)? } catch { std.sys.IoError { .. } => .None }
+    parse_pi_settings(text ?? fail BadPiSettings { why: "Cannot read Pi settings: $path" })?
+}
+
+priv fn pin_problem(p: PiPackage) -> Option<str> {
+    if p.git {
+        if matches(p.pin ?? "", PINNED_REF) { return .None }
+        return .Some("${p.name} is not pinned to a release tag or full commit (${p.source})")
+    }
+    if matches(p.pin ?? "", EXACT_VERSION) { return .None }
+    .Some("${p.name} is not pinned to an exact version (${p.source})")
+}
+
+priv fn npm_dir(m: Machine) -> str { m.in_home(".pi/agent/npm") }
+
+priv fn clone_dir(m: Machine, p: PiPackage) -> str { m.in_home(".pi/agent/git/${p.name}") }
+
+priv fn commit_of(clone: str, rev: str) -> Option<str> needs { Vars, std.sys.Fs, std.sys.Process } {
+    let r = probe(["git", "-C", clone.clone(), "rev-parse", "--verify", "--quiet", "$rev^{commit}"])
+    let commit = r.stdout.trim()
+    if r.ok() && commit != "" { .Some(commit) } else { .None }
+}
+
+/// What is on disk: the npm version, or the commit checked out.
+priv fn installed_pin(m: Machine, p: PiPackage) -> Option<str> needs { Vars, std.sys.Fs, std.sys.Process } {
+    if p.git { return commit_of(clone_dir(m, p), "HEAD") }
+    let text = try { read_file("${npm_dir(m)}/node_modules/${p.name}/package.json")? } catch { std.sys.IoError { .. } => .None }
+    json_text(json(text ?? "") ?? .Null, "version")
+}
+
+/// Why `p` is not installed at its pin, or `None` when it is. A tag Pi has not fetched reads as
+/// off-pin; this never reaches for the network.
+pub fn pi_drift(m: Machine, p: PiPackage) -> Option<str> needs { Vars, std.sys.Fs, std.sys.Process } {
+    if pin_problem(p) is .Some(why) { return .Some(why.clone()) }
+    pi_mismatch(m, p)
+}
+
+/// The same without judging how exact the pin is.
+pub fn pi_mismatch(m: Machine, p: PiPackage) -> Option<str> needs { Vars, std.sys.Fs, std.sys.Process } {
+    let pin = p.pin ?? ""
+    let .Some(have) = installed_pin(m, p) else { return .Some("${p.name}@$pin is not installed") }
+    if !p.git { return if have == pin { .None } else { .Some("${p.name}: declared $pin, installed $have") } }
+    if have == (commit_of(clone_dir(m, p), pin) ?? "") { return .None }
+    .Some("${p.name}: declared $pin, checked out ${first_chars(have, 10)}")
+}
+
+priv fn pi_verify(m: Machine) -> u8 needs { Vars, Screen, std.sys.Fs, std.sys.Process } fails { BadPiSettings } {
+    let s = read_pi_settings(m)?
+    let bad = false
+    for list in [s.npm.clone(), s.git.clone()] {
+        for p in list {
+            if pi_drift(m, p) is .Some(why) {
+                warning(why)
+                bad = true
+            }
+        }
+    }
+    if bad { return 1 }
+    success("${s.npm.len() + s.git.len()} Pi plugin(s) installed at their exact pins")
+    0
+}
+
+priv fn pi_status(m: Machine) -> u8 needs { Vars, Screen, std.sys.Fs, std.sys.Process } fails { BadPiSettings } {
+    let s = read_pi_settings(m)?
+    let bad = false
+    for list in [s.npm.clone(), s.git.clone()] {
+        for p in list {
+            let have = installed_pin(m, p)
+            // an unpinned npm package that is absent on both sides still gets a tick here, but fails below
+            let drifted = pi_drift(m, p).is_some()
+            let level = if p.git { !drifted } else { (p.pin ?? "") == (have ?? "") }
+            if drifted { bad = true }
+            let shown = if p.git { first_chars(have ?? "missing", 10) } else { have ?? "missing" }
+            let verb = if p.git { "checked out" } else { "installed" }
+            raw("  ${if level { "✓" } else { "!" }} ${p.name}  declared ${p.pin ?? "floating"} · $verb $shown")
+        }
+    }
+    if bad { 1 } else { 0 }
+}
+
+/// Gives the npm directory its own package.json, so `bun add` stops there. When stow folds ~/.pi into one
+/// link, the nearest one above it is this repo's, and the plugins would land in the repo.
+priv fn bun_add(m: Machine, packages: Vec<PiPackage>) -> u8 needs { Screen, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = npm_dir(m)
+    std.sys.Fs.make_dir_all(dir)?
+    let manifest = "$dir/package.json"
+    if read_file(manifest)?.is_none() { write_file(manifest, "{\n  \"private\": true\n}\n")? }
+    let argv: Vec<str> = ["bun", "add", "--exact"]
+    for p in packages { argv.push("${p.name}@${p.pin ?? ""}") }
+    Screen.run(argv, dir, false)
+}
+
+/// Pi fetches a tag into FETCH_HEAD only, so `verify`, which looks inside the clone, needs the tag
+/// fetched as a real ref afterwards.
+priv fn reconcile_git(m: Machine, packages: Vec<PiPackage>) -> u8 needs { Vars, Screen, std.sys.Fs, std.sys.Process } {
+    if packages.len() == 0 { return 0 }
+    if !has_command("pi") {
+        error("Pi is required to install git Pi packages")
+        return 1
+    }
+    for p in packages {
+        let pin = p.pin ?? ""
+        info("Reconciling ${p.name} at $pin with Pi")
+        let code = Screen.run(["pi", "update", "--extension", p.source.clone()], "", false)
+        if code != 0 {
+            error("Pi could not install ${p.source}")
+            return code
+        }
+        if matches(pin, "^[0-9a-f]{40}$") { continue }
+        let clone = clone_dir(m, p)
+        let r = probe(["git", "-C", clone.clone(), "fetch", "--quiet", "--no-tags", "origin", "+refs/tags/$pin:refs/tags/$pin"])
+        if !r.ok() { warning("Could not fetch tag $pin into $clone") }
+    }
+    0
+}
+
+priv fn pi_install(m: Machine) -> u8 needs { Vars, Screen, std.sys.Fs, std.sys.Process } fails { BadPiSettings, std.sys.IoError } {
+    let s = read_pi_settings(m)?
+    if s.npm.any({ p => pin_problem(p).is_some() }) {
+        error("Every Pi npm package must have an exact version before installation")
+        return 1
+    }
+    let unpinned = false
+    for p in s.git {
+        if pin_problem(p) is .Some(why) {
+            error(why)
+            unpinned = true
+        }
+    }
+    if unpinned { return 1 }
+    if s.npm.len() > 0 {
+        if !ensure_bun(m) {
+            error("Bun is required to install Pi plugins")
+            return 1
+        }
+        info("Installing ${s.npm.len()} pinned Pi plugin(s) with Bun")
+        let code = bun_add(m, s.npm)?
+        if code != 0 {
+            error("Pi plugin installation failed")
+            return code
+        }
+    }
+    let code = reconcile_git(m, s.git)
+    if code != 0 { return code }
+    pi_verify(m)?
+}
+
+/// The newest `vX.Y.Z` in `git ls-remote --tags` output.
+pub fn newest_tag(output: str) -> Option<str> {
+    let best: Option<str> = .None
+    let best_parts: Vec<u64> = [0, 0, 0]
+    for l in output.split("\n") {
+        let at = l.find("refs/tags/") ?? l.len()
+        if at == l.len() { continue }
+        let tag = l[at + "refs/tags/".len()..].trim()
+        if !matches(tag, "^v?\\d+\\.\\d+\\.\\d+$") { continue }
+        let parts: Vec<u64> = []
+        for p in (if tag.starts_with("v") { tag[1..].clone() } else { tag.clone() }).split(".") { parts.push(std.num.parse_u64(p) ?? 0) }
+        if best.is_none() || !newer(best_parts, parts) {
+            best = .Some(tag)
+            best_parts = parts
+        }
+    }
+    best
+}
+
+priv fn newer(a: Vec<u64>, b: Vec<u64>) -> bool {
+    for i in 0..3u64 { if a[i] != b[i] { return a[i] > b[i] } }
+    false
+}
+
+priv struct PiUpdate { package: PiPackage, from: str, to: str, next: str }
+
+priv fn pi_updates(s: PiSettings, mut gone: bool) -> Vec<PiUpdate> needs { Vars, Screen, std.sys.Fs, std.sys.Process } {
+    let out: Vec<PiUpdate> = []
+    for p in s.npm {
+        let r = probe(["bun", "pm", "view", p.name.clone(), "version", "--json"])
+        let latest = if r.ok() { (json(r.stdout) ?? .Null).as_str() ?? "" } else { "" }
+        if !matches(latest, EXACT_VERSION) {
+            warning("Could not look up ${p.name}")
+        } else if latest != (p.pin ?? "") {
+            out.push(PiUpdate { package: p.clone(), from: p.pin.clone() ?? "floating", to: latest, next: "npm:${p.name}@$latest" })
+        }
+    }
+    for p in s.git {
+        let r = ls_remote(["--tags", "--refs", "https://${p.name}"])
+        if remote_state(r) == .Gone {
+            gone = true
+            warning("${p.name} is deleted or private: a new machine cannot install it. Repoint or remove it in Pi's settings.json")
+            continue
+        }
+        let latest = if r.ok() { newest_tag(r.stdout) ?? "" } else { "" }
+        let pin = p.pin.clone() ?? "floating"
+        if latest == "" {
+            warning("Could not look up release tags for ${p.name}")
+        } else if latest != pin {
+            let from = if matches(pin, "^[0-9a-f]{40}$") { first_chars(pin, 10) } else { pin }
+            out.push(PiUpdate { package: p.clone(), from, to: latest, next: "git:${p.name}@$latest" })
+        }
+    }
+    out
+}
+
+/// Swaps whole package sources in the settings text and leaves the rest of its formatting alone.
+priv fn with_sources(s: PiSettings, chosen: Vec<PiUpdate>) -> str fails { BadPiSettings } {
+    let text = s.text.clone()
+    for u in chosen {
+        let n = std.text.count(text, "\"${u.package.source}\"")
+        if n != 1 { fail BadPiSettings { why: "Expected one declaration for ${u.package.source}, found $n" } }
+        text = text.replace("\"${u.package.source}\"", "\"${u.next}\"")
+    }
+    if text.ends_with("\n") { text } else { "$text\n" }
+}
+
+priv fn pi_update(m: Machine, all: bool, look: Look) -> u8 needs { Vars, Screen, std.sys.Fs, std.sys.Process } fails { BadPiSettings, std.sys.IoError } {
+    let s = read_pi_settings(m)?
+    // asking npm for versions needs it too, not only installing them
+    if s.npm.len() > 0 && !ensure_bun(m) {
+        error("Bun is required to update Pi plugins")
+        return 1
+    }
+    let gone = false
+    let available = pi_updates(s, mut gone)
+    if available.len() == 0 {
+        if gone { info("No updates for the other Pi plugins") } else { success("Pi plugins are up to date") }
+        return 0
+    }
+    let chosen: Vec<PiUpdate> = []
+    for u in available {
+        let change = "${u.package.name}: ${u.from} → ${u.to}"
+        if all {
+            info(change)
+            chosen.push(u.clone())
+        } else if look.interactive() && Screen.confirm("Update $change?", false) {
+            chosen.push(u.clone())
+        } else {
+            info("$change (not selected)")
+        }
+    }
+    if chosen.len() == 0 {
+        info("No Pi plugin updates selected")
+        return 0
+    }
+    let text = with_sources(s, chosen)?
+    let next = parse_pi_settings(text)?
+
+    // npm packages install before the pins move, so a failed install changes nothing.
+    if chosen.any({ u => !u.package.git }) {
+        if next.npm.any({ p => pin_problem(p).is_some() }) {
+            error("Every Pi npm package must have an exact version before updating")
+            return 1
+        }
+        let code = bun_add(m, next.npm)?
+        if code != 0 {
+            error("Pi plugin update failed; tracked pins were not changed")
+            return code
+        }
+    }
+    let path = pi_settings_path(m)
+    if (try write_file(path, text)) is .Err(e) {
+        error("Plugins installed, but the tracked settings could not be updated: $e")
+        return 1
+    }
+    // Pi reads git pins from the settings file, so those move first and go back if Pi fails.
+    let moved = next.git.filter { p => chosen.any({ u => u.next == p.source }) }
+    let code = reconcile_git(m, moved)
+    if code != 0 {
+        write_file(path, s.text)?
+        error("Git package update failed; tracked pins were restored (run `dotfiles pi install` to realign)")
+        return code
+    }
+    success("Updated ${chosen.len()} Pi plugin pin(s)")
+    0
+}
+
+pub fn pi(m: Machine, args: Vec<str>, look: Look) -> u8 needs { Vars, Screen, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let sub = if args.len() > 0 { args[0].clone() } else { "status" }
+    try {
+        match sub {
+            "install" => pi_install(m)?,
+            "status" => pi_status(m)?,
+            "update" => pi_update(m, args.contains("--all"), look)?,
+            "verify" => pi_verify(m)?,
+            _ => {
+                error("usage: dotfiles pi {install|status|update [--all]|verify}")
+                1
+            },
+        }
+    } catch {
+        BadPiSettings { why } => {
+            error(why)
+            1
+        },
+        _ => ?,
+    }
+}

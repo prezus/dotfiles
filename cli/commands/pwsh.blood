@@ -1,0 +1,62 @@
+/// PowerShell modules from packages/pwsh.txt, in CurrentUser scope so nothing needs sudo.
+///
+/// `-NonInteractive` turns any prompt into an error. Without it the child waits on a question nobody sees.
+namespace dotfiles
+
+pub fn pwsh_command(script: str) -> Vec<str> {
+    ["pwsh", "-NoProfile", "-NonInteractive", "-Command", "$$ErrorActionPreference = 'Stop'; $script"]
+}
+
+priv fn pwsh_quoted(s: str) -> str { "'${s.replace("'", "''")}'" }
+
+pub fn pwsh_install(name: str) -> Vec<str> {
+    pwsh_command("Install-PSResource -Name ${pwsh_quoted(name)} -Scope CurrentUser -TrustRepository -AcceptLicense")
+}
+
+pub fn pwsh_update(names: Vec<str>) -> Vec<str> {
+    pwsh_command("Update-PSResource -Name ${joined(names.map { n => pwsh_quoted(n) }, ",")} -Scope CurrentUser -TrustRepository -AcceptLicense")
+}
+
+/// Removes every version but the newest. Update-PSResource keeps the old ones, and Microsoft.Graph
+/// alone is about 40 modules.
+pub fn pwsh_prune() -> Vec<str> { pwsh_command(PWSH_PRUNE) }
+
+const PWSH_PRUNE: str = r#"Get-InstalledPSResource -Scope CurrentUser | Group-Object Name | Where-Object Count -gt 1 | ForEach-Object { $_.Group | Sort-Object Version -Descending | Select-Object -Skip 1 | ForEach-Object { Uninstall-PSResource -Name $_.Name -Version "[$($_.Version)]" -Scope CurrentUser -SkipDependencyCheck; Write-Host "removed $($_.Name) $($_.Version)" } }"#
+
+/// The modules each one requires come from the manifests: Get-InstalledPSResource leaves them empty.
+const PWSH_LIST: str = r#"$r = @(Get-InstalledPSResource -Scope CurrentUser); $req = @{}; if ($r.Count -gt 0) { Get-Module -ListAvailable -Name @($r.Name | Select-Object -Unique) | ForEach-Object { $req[$_.Name] += @($_.RequiredModules | ForEach-Object Name) } }; @($r | Group-Object Name | ForEach-Object { [pscustomobject]@{ name = $_.Name; versions = @($_.Group | ForEach-Object { "$($_.Version)" }); requires = @($req[$_.Name] | Where-Object { $_ } | Select-Object -Unique) } }) | ConvertTo-Json -Depth 3 -Compress -AsArray"#
+
+pub struct PwshModule { name: str, versions: Vec<str>, needed: Vec<str> }
+
+/// `None` when pwsh cannot answer.
+pub fn pwsh_installed() -> Option<Vec<PwshModule>> needs { Vars, std.sys.Fs, std.sys.Process } {
+    let r = probe(pwsh_command(PWSH_LIST))
+    if !r.ok() { return .None }
+    let .Some(v) = json(r.stdout) else { return .None }
+    let out: Vec<PwshModule> = []
+    for x in json_items(v) {
+        out.push(PwshModule {
+            name: json_text(x, "name") ?? "",
+            versions: json_texts(json_field(x, "versions") ?? .Null) ?? [],
+            needed: json_texts(json_field(x, "requires") ?? .Null) ?? [],
+        })
+    }
+    .Some(out)
+}
+
+pub struct PwshDrift { missing: Vec<str>, untracked: Vec<str> }
+
+/// A module another one requires is not "untracked": it came with its parent.
+pub fn pwsh_drift(declared: Vec<str>, have: Vec<PwshModule>) -> PwshDrift {
+    let known: Vec<str> = []
+    let installed: Vec<str> = []
+    for d in declared { known.push(std.text.lower(d)) }
+    for h in have {
+        installed.push(std.text.lower(h.name))
+        for r in h.needed { known.push(std.text.lower(r)) }
+    }
+    let out = PwshDrift { missing: [], untracked: [] }
+    for d in declared { if !installed.contains(std.text.lower(d)) { out.missing.push(d.clone()) } }
+    for h in have { if !known.contains(std.text.lower(h.name)) { out.untracked.push(h.name.clone()) } }
+    out
+}

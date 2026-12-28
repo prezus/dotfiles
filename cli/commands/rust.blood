@@ -1,0 +1,86 @@
+/// `dotfiles rust`: rustup, then the toolchains, components and targets in packages/rust.txt.
+namespace dotfiles
+
+/// `<kind> <value>` lines. Unknown kinds are skipped.
+pub fn rust_list(text: str) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    let kinds: Vec<str> = ["toolchain", "component", "target", "esp"]
+    for l in listed(text) {
+        let w = words(l)
+        if w.len() < 2 || !kinds.contains(w[0]) { continue }
+        out.push(Entry { kind: w[0].clone(), name: joined(w.slice(1, w.len()), " ") })
+    }
+    out
+}
+
+pub fn install_rustup(m: Machine) -> bool needs { Vars, Screen, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if has_command("rustup") {
+        success("rustup already installed")
+    } else {
+        info("Installing rustup...")
+        let script = "curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path"
+        if Screen.run(["/bin/bash", "-c", script], "", true) != 0 {
+            warning("rustup install failed")
+            return false
+        }
+    }
+    // cargo must be on PATH for the steps after this one
+    if read_file(m.in_home(".cargo/env"))? is .Some(env) { absorb_shellenv(env) }
+    Vars.prepend("PATH", m.in_home(".cargo/bin"))
+    true
+}
+
+pub fn apply_rust_list(m: Machine) -> bool needs { Vars, Screen, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let .Some(text) = read_file(m.package_file("rust.txt"))? else {
+        info("no rust.txt; skipping toolchains/targets")
+        return true
+    }
+    let ok = true
+    for e in rust_list(text) {
+        let argv: Vec<str> = match e.kind {
+            // rustup's own updates belong to `dotfiles update`
+            "toolchain" => ["rustup", "toolchain", "install", e.name.clone(), "--no-self-update"],
+            "esp" => continue,
+            _ => ["rustup", e.kind.clone(), "add", e.name.clone()],
+        }
+        if probe(argv).ok() {
+            success("${e.kind}: ${e.name}")
+        } else {
+            ok = false
+            warning("${e.kind} failed: ${e.name}")
+        }
+    }
+    ok
+}
+
+/// The ESP (Xtensa) toolchain. Separate because espup is a crate from packages/cargo.txt.
+pub fn install_rust_esp(m: Machine) -> bool needs { Vars, Screen, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if !rust_list(read_file(m.package_file("rust.txt"))? ?? "").any({ e => e.kind == "esp" }) { return true }
+    if !has_command("espup") {
+        warning("espup not installed yet (packages/cargo.txt — run: dotfiles lang-tools)")
+        return false
+    }
+    let have = probe(["rustup", "toolchain", "list"])
+    if !have.ok() {
+        warning("could not inspect installed Rust toolchains")
+        return false
+    }
+    if have.stdout.split("\n").any({ l => l.starts_with("esp") }) {
+        success("ESP (Xtensa) toolchain already installed")
+        return true
+    }
+    info("Installing ESP (Xtensa) toolchain via espup...")
+    if Screen.run(["espup", "install"], "", false) == 0 {
+        success("ESP toolchain installed")
+        return true
+    }
+    warning("espup install failed")
+    false
+}
+
+pub fn rust(m: Machine) -> u8 needs { Vars, Screen, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if !install_rustup(m)? { return 1 }
+    let list_ok = apply_rust_list(m)?
+    let esp_ok = install_rust_esp(m)?
+    if list_ok && esp_ok { 0 } else { 1 }
+}

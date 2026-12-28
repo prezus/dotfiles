@@ -1,0 +1,56 @@
+namespace dotfiles
+
+priv fn git(root: str, args: Vec<str>) -> bool needs { Vars, std.sys.Fs, std.sys.Process } {
+    let argv: Vec<str> = ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"]
+    for a in args { argv.push(a.clone()) }
+    probe(argv, root).ok()
+}
+
+test "the fix declares new packages by manager and leaves pending removals alone" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("fixes")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let root = d.path()
+        provide { Vars.Live([("PATH", "$root/bin:/usr/bin:/bin"), ("HOME", "/nonexistent")]) } {
+            let m = Machine {
+                platform: .Linux, distro: .Arch, home: "/nonexistent", root: root.clone(),
+                skills_repo: "", skills_src: "", omarchy_path: "",
+            }
+            let fake = "$root/bin/pacman"
+            write_file(fake, "#!/bin/sh\ncase \"$$1\" in -Qqen) printf 'git\\nold\\nnew\\n';; -Qqem) printf 'aur-old\\naur-new\\n';; esac\n")?
+            set_mode(fake, 493)?
+            write_file(m.package_file("arch.txt"), "git\nold\n")?
+            write_file(m.package_file("aur.txt"), "aur-old\n")?
+            assert git(root, ["init", "-q"]) && git(root, ["add", "-A"]) && git(root, ["commit", "-qm", "one"])
+            // removed but not committed, in both files
+            write_file(m.package_file("arch.txt"), "git\n")?
+            write_file(m.package_file("aur.txt"), "")?
+            assert fix_untracked(m)? == "appended 2 entries — review git diff (skipped 2 pending removal — run: dotfiles reconcile)"
+            assert read_file(m.package_file("arch.txt"))? == .Some("git\nnew\n")
+            assert read_file(m.package_file("aur.txt"))? == .Some("aur-new\n")
+        }
+    }
+}
+
+test "a package removed in history is not declared again" {
+    provide { std.sys.Host, Vars.Live([("PATH", "/usr/bin:/bin"), ("HOME", "/nonexistent")]) } {
+        let d = std.r#test.TempDir.with_prefix("fixes")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let root = d.path()
+        let m = Machine {
+            platform: .Darwin, distro: .Macos, home: "/nonexistent", root: root.clone(),
+            skills_repo: "", skills_src: "", omarchy_path: "",
+        }
+        write_file(m.package_file("bundle"), "brew \"jq\"\nbrew \"old\" , link: false\n")?
+        assert git(root, ["init", "-q"]) && git(root, ["add", "-A"]) && git(root, ["commit", "-qm", "one"])
+        write_file(m.package_file("bundle"), "brew \"jq\"\n")?
+        assert git(root, ["commit", "-qam", "two"])
+        assert removed_entries(m)? == ["brew \"old\""]
+        write_file(m.package_file("bundle"), "")?
+        write_file("$root/bin/brew", "#!/bin/sh\nfor a; do case $$a in --file=*) echo 'brew \"x\"' > \"$${a#--file=}\";; esac; done\n")?
+        set_mode("$root/bin/brew", 493)?
+        Vars.prepend("PATH", "$root/bin")
+        assert fix_untracked(m)? == "nothing declared, so nothing is untracked"
+        assert read_file(m.package_file("bundle"))? == .Some("")
+    }
+}

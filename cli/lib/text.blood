@@ -1,0 +1,106 @@
+/// Small text helpers shared by the commands.
+namespace dotfiles
+
+pub fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    for c in s.chars() {
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+            if cur != "" { out.push(std.mem.take(mut cur)) }
+        } else {
+            std.text.push_char(mut cur, c)
+        }
+    }
+    if cur != "" { out.push(cur) }
+    out
+}
+
+pub fn is_digits(s: str) -> bool {
+    if s.is_empty() { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+/// Number of characters, which is what the columns of a terminal table count.
+pub fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+pub fn repeated(s: str, times: u64) -> str {
+    let out = ""
+    for _ in 0..times { out.push(s) }
+    out
+}
+
+pub fn pad_end(s: str, width: u64) -> str {
+    let n = char_count(s)
+    if n >= width { s.clone() } else { "$s${repeated(" ", width - n)}" }
+}
+
+pub fn first_chars(s: str, n: u64) -> str {
+    let out = ""
+    let seen: u64 = 0
+    for c in s.chars() {
+        if seen == n { break }
+        std.text.push_char(mut out, c)
+        seen += 1
+    }
+    out
+}
+
+pub fn first_line(s: str) -> str {
+    let lines = s.split("\n")
+    if lines.len() == 0 { "" } else { lines[0].trim() }
+}
+
+/// Lines of `s`, trimmed, without the empty ones.
+pub fn filled_lines(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in s.split("\n") {
+        let t = line.trim()
+        if t != "" { out.push(t) }
+    }
+    out
+}
+
+pub fn trim_end(s: str) -> str {
+    let n = s.len()
+    while n > 0 && (s.byte(n - 1) == '\n' || s.byte(n - 1) == ' ' || s.byte(n - 1) == '\r' || s.byte(n - 1) == '\t') { n -= 1 }
+    s[..n].clone()
+}
+
+/// Everything after the last `/`.
+pub fn base_name(path: str) -> str {
+    let parts = path.split("/")
+    parts[parts.len() - 1].clone()
+}
+
+pub fn joined(xs: Vec<str>, sep: str) -> str { std.text.join(xs, sep) }
+
+/// The first match of `pattern`'s capture group 1 in `text`, trimmed. Patterns are literals here,
+/// so one that does not compile is a bug and stops the program.
+pub fn capture(text: str, pattern: str) -> Option<str> {
+    let m = compiled(pattern)
+    let .Some(found) = m.captures(text) else { return .None }
+    let .Some(group) = found.text(text, 1) else { return .None }
+    .Some(group.trim())
+}
+
+pub fn matches(text: str, pattern: str) -> bool { regex.is_match(compiled(pattern), text) }
+
+priv fn compiled(pattern: str) -> regex.Matcher {
+    try { regex.Matcher.compile(pattern, regex.CompileOptions {})? } catch {
+        _ => {
+            assert false
+            compiled("")
+        },
+    }
+}
+
+/// The first dotted version number in `text`.
+pub fn first_version(text: str) -> str { capture(text, "([0-9]+(?:\\.[0-9]+)+)") ?? "undefined" }

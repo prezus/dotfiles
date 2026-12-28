@@ -1,0 +1,39 @@
+/// Reading JSON that other programs wrote: a missing or mistyped field is an ordinary answer.
+namespace dotfiles
+
+pub fn json(text: str) -> Option<std.json.Value> {
+    try { .Some(std.json.Value.parse(text)?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn json_field(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v.get_view(key) is .Some(x) { .Some(x.to_owned()) } else { .None }
+}
+
+pub fn json_text(v: std.json.Value, key: str) -> Option<str> {
+    if v.get_view(key) is .Some(x) { x.as_str() } else { .None }
+}
+
+/// The strings of an array, or `None` when it is not an array of strings.
+pub fn json_texts(v: std.json.Value) -> Option<Vec<str>> {
+    if !v.is_array() { return .None }
+    let out: Vec<str> = []
+    for i in 0..v.len() {
+        let .Some(x) = v.at_view(i) else { return .None }
+        let .Some(s) = x.as_str() else { return .None }
+        out.push(s)
+    }
+    .Some(out)
+}
+
+pub fn json_items(v: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    if !v.is_array() { return out }
+    for i in 0..v.len() { if v.at_view(i) is .Some(x) { out.push(x.to_owned()) } }
+    out
+}
+
+pub fn json_keys(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v is .Object { keys, .. } { for i in 0..keys.len() { out.push(keys.get(i).clone()) } }
+    out
+}

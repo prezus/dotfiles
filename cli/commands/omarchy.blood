@@ -1,0 +1,43 @@
+/// `dotfiles omarchy-includes`: one include line in the terminal config Omarchy owns.
+///
+/// Omarchy's file carries the current theme's include, and `omarchy refresh config` rewrites the file
+/// from its default. So it stays Omarchy's, our settings live beside it, and this puts our line back.
+/// Only ghostty: foot.ini has sections, so a block at its end would land in the wrong one.
+namespace dotfiles
+
+pub fn omarchy_includes(m: Machine) -> u8 needs { Screen, std.sys.Fs } fails { std.sys.IoError } {
+    if m.distro != .Omarchy {
+        info("not Omarchy — nothing to include")
+        return 0
+    }
+    let config = m.in_home(".config/ghostty/config")
+    let touched = false
+    let refused = false
+    if read_file(config)? is .Some(now) {
+        // `?` makes the include optional, so ghostty starts before stow has run
+        let line = "config-file = ?${m.in_home(".config/ghostty/personal.conf")}"
+        try {
+            let next = apply_managed_block(now, [line], Markers.named("ghostty"), [])?
+            if next == now {
+                success("$config — include already present")
+            } else {
+                write_file(config, next)?
+                success("$config — include added")
+                touched = true
+            }
+        } catch {
+            BadMarkers { why } => {
+                report_bad_markers(config, BadMarkers { why: why.clone() })
+                refused = true
+            },
+            _ => ?,
+        }
+    }
+    if !touched && !refused { info("terminal includes already up to date") }
+    for path in [config.clone(), m.in_home(".config/foot/foot.ini")] {
+        if read_file(path)? is .Some(text) && !text.contains("current/theme") {
+            warning("$path lost its omarchy theme include — omarchy theme set will not apply")
+        }
+    }
+    if refused { 1 } else { 0 }
+}

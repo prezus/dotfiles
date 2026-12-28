@@ -1,0 +1,80 @@
+/// What someone presses for each thing they want to do, so two machines can be compared by intention.
+namespace dotfiles
+
+pub struct KeyAction { id: str, group: str, prompt: str }
+
+pub fn key_actions() -> Vec<KeyAction> { [
+    KeyAction { id: "copy", group: "edit", prompt: "Copy" },
+    KeyAction { id: "paste", group: "edit", prompt: "Paste" },
+    KeyAction { id: "cut", group: "edit", prompt: "Cut" },
+    KeyAction { id: "select-all", group: "edit", prompt: "Select all" },
+    KeyAction { id: "undo", group: "edit", prompt: "Undo" },
+    KeyAction { id: "redo", group: "edit", prompt: "Redo" },
+    KeyAction { id: "save", group: "edit", prompt: "Save" },
+    KeyAction { id: "find", group: "edit", prompt: "Find" },
+    KeyAction { id: "find-next", group: "edit", prompt: "Find next" },
+    KeyAction { id: "line-start", group: "text", prompt: "Jump to start of line" },
+    KeyAction { id: "line-end", group: "text", prompt: "Jump to end of line" },
+    KeyAction { id: "doc-start", group: "text", prompt: "Jump to start of document" },
+    KeyAction { id: "doc-end", group: "text", prompt: "Jump to end of document" },
+    KeyAction { id: "word-left", group: "text", prompt: "Move one word left" },
+    KeyAction { id: "word-right", group: "text", prompt: "Move one word right" },
+    KeyAction { id: "select-line-start", group: "text", prompt: "Select to start of line" },
+    KeyAction { id: "select-line-end", group: "text", prompt: "Select to end of line" },
+    KeyAction { id: "delete-word-left", group: "text", prompt: "Delete the word to the left" },
+    KeyAction { id: "delete-to-line-start", group: "text", prompt: "Delete to start of line" },
+    KeyAction { id: "new-tab", group: "tab", prompt: "New tab" },
+    KeyAction { id: "close-tab", group: "tab", prompt: "Close tab" },
+    KeyAction { id: "reopen-tab", group: "tab", prompt: "Reopen the last closed tab" },
+    KeyAction { id: "next-tab", group: "tab", prompt: "Next tab" },
+    KeyAction { id: "prev-tab", group: "tab", prompt: "Previous tab" },
+    KeyAction { id: "first-tab", group: "tab", prompt: "Jump to the first tab" },
+    KeyAction { id: "new-window", group: "window", prompt: "New window" },
+    KeyAction { id: "close-window", group: "window", prompt: "Close window" },
+    KeyAction { id: "quit-app", group: "window", prompt: "Quit the application" },
+    KeyAction { id: "app-switcher", group: "window", prompt: "Switch between windows" },
+    KeyAction { id: "fullscreen", group: "window", prompt: "Toggle fullscreen" },
+    KeyAction { id: "launcher", group: "system", prompt: "Open the launcher (Spotlight / Omarchy menu)" },
+    KeyAction { id: "reload", group: "system", prompt: "Reload the page" },
+    KeyAction { id: "address-bar", group: "system", prompt: "Focus the address bar" },
+    KeyAction { id: "command-palette", group: "system", prompt: "Open the command palette" },
+    KeyAction { id: "preferences", group: "system", prompt: "Open preferences" },
+    KeyAction { id: "screenshot", group: "system", prompt: "Take a screenshot of a region" },
+    KeyAction { id: "lock", group: "system", prompt: "Lock the screen" },
+] }
+
+@derive(std.Json)
+pub struct KeyEntry { action: str, chord: Option<str> }
+
+@derive(std.Json)
+pub struct KeyProfile { machine: str, platform: str, capturedAt: str, entries: Vec<KeyEntry> }
+
+pub struct KeyDiff { prompt: str, left: Option<str>, right: Option<str> }
+
+priv fn entry_for(p: KeyProfile, id: str) -> Option<KeyEntry> {
+    // the last one wins, as in a profile edited by hand
+    let found: Option<KeyEntry> = .None
+    for e in p.entries { if e.action == id { found = .Some(e.clone()) } }
+    found
+}
+
+/// One row per action either profile knows, unknown ones last.
+pub fn diff_profiles(a: KeyProfile, b: KeyProfile) -> Vec<KeyDiff> {
+    let ids: Vec<str> = []
+    let actions = key_actions()
+    for x in actions { ids.push(x.id.clone()) }
+    for p in [a.clone(), b.clone()] { for e in p.entries { add_new(mut ids, e.action) } }
+    let out: Vec<KeyDiff> = []
+    for id in ids {
+        let l = entry_for(a, id)
+        let r = entry_for(b, id)
+        if l.is_none() && r.is_none() { continue }
+        let prompt = if actions.find_index({ x => x.id == id }) is .Some(i) { actions[i].prompt.clone() } else { id.clone() }
+        out.push(KeyDiff {
+            prompt,
+            left: if l is .Some(e) { e.chord.clone() } else { .None },
+            right: if r is .Some(e) { e.chord.clone() } else { .None },
+        })
+    }
+    out
+}

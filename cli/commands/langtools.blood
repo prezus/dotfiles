@@ -1,0 +1,111 @@
+/// `dotfiles lang-tools`: crates, Go tools and PowerShell modules, installed by their own toolchains.
+namespace dotfiles
+
+/// `github.com/a-h/templ/cmd/templ` installs `templ`. A trailing `/v3` is not the name.
+pub fn go_binary(path: str) -> str {
+    let parts = path.split("/")
+    let last = parts[parts.len() - 1].clone()
+    if last.starts_with("v") && is_digits(last[1..]) && parts.len() > 1 { parts[parts.len() - 2].clone() } else { last }
+}
+
+/// Where `go install` writes. Empty when go cannot say.
+pub fn go_bin_dir() -> str needs { Vars, std.sys.Fs, std.sys.Process } {
+    let r = probe(["go", "env", "GOBIN", "GOPATH"])
+    if !r.ok() { return "" }
+    let lines = r.stdout.split("\n")
+    if lines[0].trim() != "" { return lines[0].trim() }
+    if lines.len() < 2 || lines[1].trim() == "" { "" } else { std.path.join(lines[1].trim(), "bin") }
+}
+
+/// Top-level lines of `cargo install --list` are `name v1.2.3:`; binaries are indented below.
+pub fn installed_crates() -> Vec<str> needs { Vars, std.sys.Fs, std.sys.Process } {
+    let out: Vec<str> = []
+    let r = probe(["cargo", "install", "--list"])
+    if !r.ok() { return out }
+    for l in r.stdout.split("\n") {
+        if l == "" || l.starts_with(" ") || l.starts_with("\t") { continue }
+        out.push(words(l)[0].clone())
+    }
+    out
+}
+
+pub fn lang_tools(m: Machine) -> StepOutcome needs { Vars, Screen, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let crates = listed(read_file(m.package_file("cargo.txt"))? ?? "")
+    let modules = listed(read_file(m.package_file("go.txt"))? ?? "")
+    // Linux machines don't run PowerShell
+    let ps: Vec<str> = if m.is_darwin() { simple_list(read_file(m.package_file("pwsh.txt"))? ?? "") } else { [] }
+    if crates.len() + modules.len() + ps.len() == 0 { return StepOutcome { ok: true, detail: "no language tools declared" } }
+    let installed: u64 = 0
+    let failed: u64 = 0
+
+    if crates.len() > 0 && !has_command("cargo") {
+        warning("cargo not found — skipping crates (dotfiles rust)")
+        failed += crates.len()
+    } else if crates.len() > 0 {
+        let have = installed_crates()
+        let missing = crates.filter { c => !have.contains(c) }
+        if missing.len() == 0 {
+            success("${crates.len()} crate(s) already installed")
+        } else {
+            info("Installing ${missing.len()} crate(s) with cargo")
+        }
+        // One at a time: cargo drops the whole batch at the first crate that does not build.
+        for c in missing {
+            if Screen.run(["cargo", "install", "--locked", c.clone()], "", false) == 0 {
+                success("crate: $c")
+                installed += 1
+            } else {
+                warning("crate failed: $c")
+                failed += 1
+            }
+        }
+    }
+
+    if modules.len() > 0 && !has_command("go") {
+        warning("go not found — skipping go tools")
+        failed += modules.len()
+    } else if modules.len() > 0 {
+        // fish skips a PATH entry whose directory does not exist, so make it before installing into it
+        let dir = go_bin_dir()
+        if dir != "" {
+            std.sys.Fs.make_dir_all(dir)?
+            Vars.prepend("PATH", dir)
+        }
+        for path in modules {
+            if has_command(go_binary(path)) { continue }
+            if Screen.run(["go", "install", "$path@latest"], "", false) == 0 {
+                success("go: ${go_binary(path)}")
+                installed += 1
+            } else {
+                warning("go install failed: $path")
+                failed += 1
+            }
+        }
+    }
+
+    if ps.len() > 0 && !has_command("pwsh") {
+        info("pwsh not installed — skipping PowerShell modules")
+    } else if ps.len() > 0 {
+        let missing = pwsh_drift(ps, pwsh_installed() ?? []).missing
+        if missing.len() == 0 { success("${ps.len()} PowerShell module(s) already installed") }
+        for name in missing {
+            info("Installing PowerShell module $name")
+            if Screen.run(pwsh_install(name), "", false) == 0 {
+                success("pwsh: $name")
+                installed += 1
+            } else {
+                warning("pwsh module failed: $name")
+                failed += 1
+            }
+        }
+    }
+
+    if failed > 0 { return StepOutcome { ok: false, detail: "$failed tool(s) failed, $installed installed" } }
+    StepOutcome { ok: true, detail: if installed > 0 { "installed $installed tool(s)" } else { "all tools present" } }
+}
+
+pub fn lang_tools_command(m: Machine) -> u8 needs { Vars, Screen, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let r = lang_tools(m)?
+    if r.ok { success(r.detail) } else { warning(r.detail) }
+    if r.ok { 0 } else { 1 }
+}

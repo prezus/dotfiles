@@ -13,8 +13,14 @@ pacman/yay on Linux. Skills live in a **separate repo**
 
 ```
 dotfiles/
-├── dotfiles                  # bash SHIM (~45 lines): ensures bun + node_modules, execs src/cli.ts
-├── src/                      # the CLI (TypeScript, run by bun)
+├── dotfiles                  # bash SHIM: installs pinned Blood, builds cli/, execs it (else src/cli.ts)
+├── cli/                      # the CLI, in Blood
+│   ├── package.blood         #   entry, dependencies, pinned compiler (toolchain.sha256: its checksums)
+│   ├── main.blood            #   argument handling + run_command
+│   ├── commands/             #   table.blood (help + completions), one file per command
+│   ├── lib/                  #   machine (paths), exec (subprocess + PATH threading), screen, stow plan
+│   └── tui/                  #   the ONLY code that knows the terminal UI library
+├── src/                      # the same CLI in TypeScript, run by bun: the FALLBACK
 │   ├── cli.ts                #   COMMANDS table — single source of truth for help + completions
 │   ├── commands/             #   one module per subcommand; doctor/ has checks|fixes|view|plain
 │   ├── lib/                  #   env, exec (subprocess + PATH threading), fs, brew, stow, steps
@@ -219,7 +225,7 @@ dotfiles rust            rustup toolchains/targets from packages/rust.txt (+ ESP
 dotfiles fish            Default login shell + fisher plugins + tool completions
 dotfiles skills          install | status   (links from prezus/skills; syncing lives in that repo)
 dotfiles pi              install | update | status | verify   (exact pins in Pi settings)
-dotfiles mcp             install | status   (Pi's mcp.json → Claude Code + Codex; doctor checks it)
+dotfiles mcp             install | status   (Pi's mcp.json → Claude Code + Codex)
 dotfiles check-packages / retry-failed / edit
 ```
 
@@ -269,20 +275,30 @@ sequences when piped.
 
 ## NOTES
 
-- **The CLI is TypeScript, run by bun.** It was bash until it hit 631 lines against a
-  documented ~370-line budget, which is what this note used to warn about. `dotfiles` is now
-  a ~45-line bash shim whose only job is the bootstrap chicken/egg: `brew "oven-sh/bun/bun"`
-  is `packages/bundle`, installed at **init step 3**, so on a bare machine the CLI's own
-  runtime does not exist when it is first invoked. The shim installs bun (brew if present,
-  else `curl bun.sh`), ensures `node_modules`, and execs `src/cli.ts`.
-  **Keep the shim bash-3.2 compatible** — macOS ships 3.2 and init steps 1–3 run under it.
-- **Adding a subcommand:** add one entry to `COMMANDS` in `src/cli.ts`. That is the single
-  source of truth for `help`, for the hidden `__commands`, and therefore for the fish
-  completion, which calls `dotfiles __commands` on every tab. There is no second list.
-- **`src/tui/` is the only OpenTUI-aware code**, plus `commands/doctor/view.tsx`. OpenTUI is
+- **The CLI is Blood (`cli/`), built on each machine.** The `dotfiles` shim hashes the sources, builds
+  into `~/.cache/dotfiles-cli/` when they changed, and execs the binary. Blood is pre-alpha and breaks
+  often, so the compiler is pinned: `toolchain:` in `cli/package.blood` plus its archives' SHA-256 in
+  `cli/toolchain.sha256`. **To upgrade:** change both, run `blood pkg update` in `cli/`, then `blood test`.
+  A build that fails is not retried until the sources change (the message names the file to delete).
+- **`src/` is the fallback.** The shim runs it with bun when Blood can't be installed or built, so a
+  behaviour change belongs in both. **Keep the shim bash-3.2 compatible**: macOS ships 3.2 and the first
+  `init` runs under it. Its stdout belongs to the CLI, and `__commands` must never start a build when an
+  older binary exists, because fish calls it on every tab.
+- **Blood layout.** Commands talk to three services so tests can replace them: `Vars` (the environment
+  later steps can amend), `Screen` (output and child processes) and `std.sys.*`. Pass `keyboard: true`
+  to `Screen.run` for a child that needs the user (sudo, chsh, $EDITOR). In the app every command runs in
+  a window with its own terminal, and that flag sends the user's keys to it; without it the child reads
+  end of file. Getting that wrong is a hang, not a cosmetic bug.
+- **Working on it:** `~/.blood/toolchains/v<version>/blood test` in `cli/`. Write files with
+  `write_file`, never `std.sys.Fs.write`: that one renames a new file into place and would replace a
+  symlinked config with a plain file.
+- **Adding a subcommand:** add it to `cli/commands/table.blood` and to `run_command` in `cli/main.blood`
+  (and to `COMMANDS` in `src/cli.ts`). The table is the source for `help`, for the hidden `__commands`,
+  and so for the fish completion.
+- **In `src/`, `src/tui/` is the only OpenTUI-aware code**, plus `commands/doctor/view.tsx`. OpenTUI is
   pre-1.0 and pinned exactly; `checks.ts` and the rest of the data layer import none of it,
   so a breaking bump touches one directory.
-- **Tests:** Run `bun run test` and `bun run typecheck` yourself; this single-user repo has
+- **Tests:** Run `blood test` in `cli/`, `bun run test` and `bun run typecheck` yourself; this single-user repo has
   no CI. Do not add tests by default. Add one for a reproduced regression, a destructive
   operation, an external contract, or a non-obvious invariant that types cannot express.
   Prefer one integration path over exhaustive unit examples. Do not test trivial formatting,

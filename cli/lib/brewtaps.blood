@@ -1,0 +1,63 @@
+/// Is every Homebrew tap still there? A tap whose repo was deleted or made private makes `brew update`
+/// open a Keychain dialog and fail with "-128", so ask each remote first and name the dead one.
+namespace dotfiles
+
+pub struct Tap {
+    name: str,
+    remote: str,
+    /// On this machine, not only in packages/bundle.
+    installed: bool,
+    state: RemoteState = .Unknown,
+    /// git's last words when the remote did not answer.
+    detail: str = "",
+    bundle_lines: Vec<str> = [],
+}
+
+/// Where `brew tap user/repo` clones from: the URL given in the bundle, else GitHub's homebrew- name.
+pub fn tap_remote(line: str) -> str {
+    let quoted = line.split("\"")
+    if quoted.len() >= 5 && quoted[2].trim() == "," { return quoted[3].clone() }
+    let parts = quoted[1].split("/")
+    "https://github.com/${parts[0]}/homebrew-${if parts.len() > 1 { parts[1].clone() } else { "undefined" }}"
+}
+
+/// Third-party taps that are installed or declared. Declared ones count: `brew bundle` clones them again.
+pub fn check_taps(m: Machine) -> Vec<Tap>
+    needs { Vars, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    let taps: Vec<Tap> = []
+    let r = probe(["brew", "tap-info", "--json", "--installed"])
+    if r.ok() {
+        for t in json_items(json(r.stdout) ?? .Null) {
+            let remote = json_text(t, "remote") ?? ""
+            let official = (json_field(t, "official") ?? .Null).as_bool() ?? false
+            if !official && remote != "" { taps.push(Tap { name: json_text(t, "name") ?? "", remote, installed: true }) }
+        }
+    }
+    let lines = listed(read_file(m.package_file("bundle"))? ?? "")
+    for l in lines {
+        let .Some(e) = parse_entry(l) else { continue }
+        if e.kind != "tap" || e.name.starts_with("homebrew/") || taps.any({ t => t.name == e.name }) { continue }
+        taps.push(Tap { name: e.name.clone(), remote: tap_remote(l), installed: false })
+    }
+    let remotes: Vec<str> = taps.map { t => t.remote.clone() }
+    let answers = std.tasks.par_map(remotes, { url => ls_remote([url.clone(), "HEAD"]) })
+    for i in 0..taps.len() {
+        taps[i].state = remote_state(answers[i])
+        if taps[i].state != .Ok {
+            let said = answers[i].stderr.trim().split("\n")
+            taps[i].detail = said[said.len() - 1].clone()
+        }
+        for l in lines {
+            let .Some(e) = parse_entry(l) else { continue }
+            if e.name == taps[i].name || e.name.starts_with("${taps[i].name}/") { taps[i].bundle_lines.push(l.clone()) }
+        }
+    }
+    taps
+}
+
+pub fn tap_remedy(t: Tap) -> Vec<str> {
+    let out: Vec<str> = []
+    if t.installed { out.push("brew untap ${t.name}   # add --force if a package from it is still installed") }
+    if t.bundle_lines.len() > 0 { out.push("remove from packages/bundle: ${joined(t.bundle_lines, " | ")}") }
+    out
+}

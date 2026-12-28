@@ -1,0 +1,268 @@
+/// `dotfiles brew`, `pacman`, `check-packages` and `retry-failed`.
+///
+/// Homebrew Bundle stays the authority for packages/bundle: it knows every directive and its options.
+namespace dotfiles
+
+priv fn bundle_command(m: Machine, action: str) -> Vec<str> {
+    let argv: Vec<str> = ["brew", "bundle", action.clone()]
+    if action == "check" { argv.push("--verbose") }
+    argv.push("--file=${m.package_file("bundle")}")
+    argv
+}
+
+/// Every directive in packages/bundle, counted the way Bundle reads them.
+priv fn bundle_size(m: Machine) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    for l in listed(read_file(m.package_file("bundle"))? ?? "") { if parse_entry(l).is_some() { n += 1 } }
+    n
+}
+
+pub fn casks_to_install(check_output: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in check_output.split("\n") {
+        if l.starts_with("→ Cask ") && l.ends_with(" needs to be installed or updated.") {
+            out.push(l["→ Cask ".len()..l.len() - " needs to be installed or updated.".len()].clone())
+        }
+    }
+    out
+}
+
+struct Missing { native: Vec<str>, aur: Vec<str> }
+
+priv fn missing_arch(m: Machine) -> Missing needs { Vars, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let have = installed_packages(m)?
+    let out = Missing { native: [], aur: [] }
+    for l in declared_packages(m)? {
+        if have.contains(l) { continue }
+        let .Some(e) = parse_entry(l) else { continue }
+        if e.kind == "aur" { out.aur.push(e.name.clone()) } else { out.native.push(e.name.clone()) }
+    }
+    out
+}
+
+pub fn check_packages(m: Machine) -> u8
+    needs { Vars, Screen, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if !m.is_darwin() { return check_arch(m)? }
+    let n = bundle_size(m)?
+    if n == 0 {
+        error("No packages/bundle")
+        return 1
+    }
+    if !has_command("brew") {
+        error("Homebrew not installed")
+        return 1
+    }
+    info("Checking packages/bundle — $n entries")
+    let code = Screen.run(bundle_command(m, "check"), "", false)
+    if code == 0 {
+        success("The Brewfile's dependencies are satisfied.")
+    } else {
+        warning("Some Brewfile dependencies are missing (install with: dotfiles brew)")
+    }
+    code
+}
+
+priv fn check_arch(m: Machine) -> u8 needs { Vars, Screen, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if !has_command("pacman") {
+        error("pacman not found — is this an Arch-like system?")
+        return 1
+    }
+    let want = declared_packages(m)?.len()
+    if want == 0 {
+        error("No packages/arch.txt")
+        return 1
+    }
+    let gaps = missing_arch(m)?
+    let total = gaps.native.len() + gaps.aur.len()
+    info("Checking packages/arch.txt + aur.txt — $want entries")
+    if total == 0 {
+        success("All declared packages are installed.")
+        return 0
+    }
+    warning("$total declared package(s) not installed (install with: dotfiles pacman)")
+    for n in gaps.native { warning("  $n") }
+    for n in gaps.aur { warning("  $n") }
+    1
+}
+
+pub fn install_packages(m: Machine) -> StepOutcome
+    needs { Vars, Screen, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    if !m.is_darwin() { return install_arch(m)? }
+    let n = bundle_size(m)?
+    if n == 0 { return StepOutcome { ok: false, detail: "no packages/bundle" } }
+    if Screen.run(bundle_command(m, "check"), "", false) == 0 {
+        return StepOutcome { ok: true, detail: "$n package entries already satisfied" }
+    }
+    // Only the casks Bundle says are pending: one outdated formula must not ask for a password.
+    let plan = probe(bundle_command(m, "check"))
+    let casks = casks_to_install("${plan.stdout}\n${plan.stderr}")
+    // A cask may call sudo, which reads the password from the terminal, so this child gets the real one.
+    let code: u8 = if casks.len() > 0 {
+        with_sudo("Homebrew is about to install or update ${casks.len()} cask(s): ${joined(casks, ", ")}. Some need administrator rights.") { =>
+            info("Running brew bundle install on the terminal (pending casks may ask for your password)")
+            Screen.run(bundle_command(m, "install"), "", true)
+        }
+    } else {
+        info("Running brew bundle install on the terminal")
+        Screen.run(bundle_command(m, "install"), "", true)
+    }
+    if code == 0 { return StepOutcome { ok: true, detail: "installed $n package entries" } }
+    warning("Homebrew Bundle reported incomplete installs — retry with: dotfiles retry-failed")
+    StepOutcome { ok: false, detail: "brew bundle install failed" }
+}
+
+/// Under --noconfirm pacman takes the first provider of `lib32-vulkan-driver`, which is NVIDIA's.
+/// Installing the driver for the GPU that is present first leaves it nothing to choose.
+priv fn vulkan_drivers() -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for v in gpu_vendors() {
+        if v == "0x1002" { out.push("lib32-vulkan-radeon") }
+        if v == "0x8086" { out.push("lib32-vulkan-intel") }
+    }
+    out
+}
+
+priv fn with_args(head: Vec<str>, tail: Vec<str>) -> Vec<str> {
+    let out = head.clone()
+    for t in tail { out.push(t.clone()) }
+    out
+}
+
+priv fn install_arch(m: Machine) -> StepOutcome
+    needs { Vars, Screen, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let want = declared_packages(m)?.len()
+    if want == 0 { return StepOutcome { ok: false, detail: "no packages/arch.txt" } }
+    let gaps = missing_arch(m)?
+    let total = gaps.native.len() + gaps.aur.len()
+    if total == 0 { return StepOutcome { ok: true, detail: "$want package entries already satisfied" } }
+
+    if gaps.native.len() > 0 {
+        with_sudo("pacman is about to install ${gaps.native.len()} package(s): ${joined(gaps.native, ", ")}.") { => install_native(gaps.native) }
+    }
+    if gaps.aur.len() > 0 {
+        // never under sudo: yay escalates itself and refuses to run as root
+        info("Installing ${gaps.aur.len()} AUR package(s) with yay")
+        let _ = Screen.run(with_args(["yay", "-S", "--needed", "--noconfirm"], gaps.aur), "", true)
+    }
+
+    // Ask what landed instead of reading exit codes: one bad AUR package fails the whole batch.
+    let left = missing_arch(m)?
+    let names = with_args(left.native, left.aur)
+    if names.len() > 0 {
+        warning("Not installed: ${joined(names, ", ")} — retry with: dotfiles retry-failed")
+        return StepOutcome { ok: false, detail: "${names.len()} package(s) failed to install" }
+    }
+    StepOutcome { ok: true, detail: "installed $total package entries" }
+}
+
+priv fn install_native(names: Vec<str>) needs { Vars, Screen, std.sys.Fs, std.sys.Process } {
+    let drivers = vulkan_drivers()
+    if drivers.len() > 0 {
+        let _ = Screen.run(with_args(["sudo", "pacman", "-S", "--needed", "--noconfirm", "--asdeps"], drivers), "", true)
+    }
+    // Declared, but already here as a dependency: `-S --needed` would skip it and leave it "missing"
+    // for good. `-Qqd` exits nonzero when any name is absent, but still lists the rest.
+    let as_deps = filled_lines(probe(with_args(["pacman", "-Qqd"], names)).stdout)
+    if as_deps.len() > 0 {
+        info("Marking ${as_deps.len()} package(s) installed as dependencies explicit: ${joined(as_deps, ", ")}")
+        let _ = Screen.run(with_args(["sudo", "pacman", "-D", "--asexplicit"], as_deps), "", true)
+    }
+    let rest = names.filter { n => !as_deps.contains(n) }
+    if rest.len() > 0 {
+        info("Installing ${rest.len()} package(s) with pacman")
+        let _ = Screen.run(with_args(["sudo", "pacman", "-S", "--needed", "--noconfirm"], rest), "", true)
+    }
+}
+
+/// Makes `brew` usable by every later step in this process.
+pub fn activate_homebrew() -> Option<str> needs { Vars, std.sys.Fs, std.sys.Process } {
+    let prefix = ""
+    if has_command("brew") { prefix = probe(["brew", "--prefix"]).stdout.trim() }
+    if prefix == "" {
+        for p in ["/opt/homebrew", "/usr/local"] {
+            if prefix == "" && path_exists("$p/bin/brew") { prefix = p.clone() }
+        }
+    }
+    if prefix == "" { return .None }
+    let env = probe(["$prefix/bin/brew", "shellenv"])
+    if env.ok() { absorb_shellenv(env.stdout) }
+    // Newer Homebrew leaves PATH to a nested eval, so set it ourselves, after the rest.
+    Vars.prepend("PATH", "$prefix/sbin")
+    Vars.prepend("PATH", "$prefix/bin")
+    .Some(prefix)
+}
+
+pub fn ensure_homebrew() -> bool needs { Vars, Screen, std.sys.Fs, std.sys.Process } {
+    if has_command("brew") {
+        let _ = activate_homebrew()
+        success("Homebrew already installed")
+        return true
+    }
+    info("Installing Homebrew (non-interactive)...")
+    let script = "NONINTERACTIVE=1 /bin/bash -c \"$$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)\""
+    if Screen.run(["/bin/bash", "-c", script], "", true) != 0 {
+        warning("Homebrew install failed")
+        return false
+    }
+    let .Some(prefix) = activate_homebrew() else {
+        warning("Homebrew installed but could not be located on PATH")
+        return false
+    }
+    success("Homebrew installed ($prefix)")
+    true
+}
+
+pub fn homebrew(m: Machine) -> u8
+    needs { Vars, Screen, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    header("Homebrew")
+    if !ensure_homebrew() { return 1 }
+    let r = install_packages(m)?
+    if r.ok { success(r.detail) } else { error(r.detail) }
+    if r.ok { 0 } else { 1 }
+}
+
+/// base-devel, git and stow, then yay. Nothing else installs stow, which a later step needs.
+pub fn ensure_yay() -> bool
+    needs { Vars, Screen, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    if !has_command("pacman") {
+        error("pacman not found — this command is for Arch-like systems")
+        return false
+    }
+    let missing: Vec<str> = []
+    // base-devel is a group, so look for a program it brings
+    if !has_command("makepkg") { missing.push("base-devel") }
+    for p in ["git", "stow"] { if !has_command(p) { missing.push(p.clone()) } }
+    if missing.len() > 0 {
+        info("Installing bootstrap packages: ${joined(missing, ", ")}")
+        let code: u8 = with_sudo("pacman needs to install ${joined(missing, ", ")} before setup can continue.") { =>
+            Screen.run(with_args(["sudo", "pacman", "-S", "--needed", "--noconfirm"], missing), "", true)
+        }
+        if code != 0 {
+            error("could not install bootstrap packages")
+            return false
+        }
+    }
+    if has_command("yay") {
+        success("pacman + yay ready")
+        return true
+    }
+    info("Installing yay from the AUR...")
+    let dir = "/tmp/yay-bootstrap.${std.sys.Process.pid()}"
+    // makepkg refuses to run as root and calls sudo itself
+    let script = "rm -rf $dir && git clone --depth 1 https://aur.archlinux.org/yay-bin.git $dir && cd $dir && makepkg -si --noconfirm && rm -rf $dir"
+    if Screen.run(["/bin/bash", "-c", script], "", true) != 0 {
+        warning("yay install failed — AUR packages will be skipped")
+        return false
+    }
+    success("yay installed")
+    true
+}
+
+pub fn pacman(m: Machine) -> u8
+    needs { Vars, Screen, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    header("Packages (pacman + yay)")
+    if !ensure_yay() { return 1 }
+    let r = install_packages(m)?
+    if r.ok { success(r.detail) } else { warning(r.detail) }
+    if r.ok { 0 } else { 1 }
+}

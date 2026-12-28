@@ -1,0 +1,156 @@
+/// `dotfiles skills`: link the skills in the separate prezus/skills repo into each agent's directory.
+///
+/// Never removes what it did not create. A real directory in the way is moved to .bak.<time>. When
+/// another provider (Omarchy) already keeps skills here, ours are linked one by one beside theirs.
+namespace dotfiles
+
+pub struct SkillEntry { name: str, target: str, foreign: bool }
+
+/// What a real skills directory holds. Empty when `dir` is a link or missing.
+pub fn skill_entries(dir: str, source: str) -> Vec<SkillEntry> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<SkillEntry> = []
+    let here = if entry_at(dir) is .Some(st) { st.kind is .Dir } else { false }
+    if !here { return out }
+    for e in std.sys.Fs.list(dir)? {
+        let path = std.path.join(dir, e.name)
+        let leads_to = if link_target(path) is .Some(t) { absolute(dir, t) } else { path }
+        out.push(SkillEntry { name: e.name.clone(), foreign: !is_within(source, leads_to), target: leads_to.clone() })
+    }
+    out
+}
+
+pub struct Merge { linked: Vec<str>, kept: Vec<str>, pruned: Vec<str> }
+
+/// One link per skill in `source`. The only entries removed are links we made whose skill is gone, never
+/// someone's own alias for a skill.
+pub fn merge_skills(dir: str, source: str) -> Merge needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let wanted: Vec<str> = []
+    for e in std.sys.Fs.list(source)? { if e.kind is .Dir { wanted.push(e.name.clone()) } }
+    let out = Merge { linked: [], kept: [], pruned: [] }
+    for e in skill_entries(dir, source)? {
+        if e.foreign {
+            out.kept.push(e.name.clone())
+        } else if !wanted.contains(e.name) && e.target == std.path.join(source, e.name) {
+            std.sys.Fs.remove(std.path.join(dir, e.name))?
+            out.pruned.push(e.name.clone())
+        }
+    }
+    wanted.sort()
+    for name in wanted {
+        let path = std.path.join(dir, name)
+        // a foreign entry under the same name stays theirs
+        if entry_at(path).is_some() { continue }
+        std.sys.Fs.symlink(std.path.join(source, name), path)?
+        out.linked.push(name.clone())
+    }
+    out
+}
+
+/// Points `link` at `target`. A wrong link is replaced; a real file or directory is moved aside.
+pub fn place_link(link: str, target: str) needs { Screen, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if link_target(link) is .Some(now) {
+        if now == target { return success("$link → already linked") }
+        std.sys.Fs.remove(link)?
+    } else if entry_at(link).is_some() {
+        let backup = "$link.bak.${std.time.format_civil(std.time.local(std.sys.Clock.wall())?, "%Y%m%d_%H%M%S")}"
+        std.sys.Fs.rename(link, backup)?
+        warning("backed up existing $link → $backup")
+    }
+    std.sys.Fs.make_dir_all(dir_name(link))?
+    std.sys.Fs.symlink(target, link)?
+    success("$link → $target")
+}
+
+priv fn install_skills(m: Machine) -> u8
+    needs { Vars, Screen, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    if !is_directory(m.skills_src) {
+        info("Cloning prezus/skills → ${m.skills_repo} (public, HTTPS)...")
+        if Screen.run(["git", "clone", "https://github.com/prezus/skills.git", m.skills_repo.clone()], "", false) != 0 {
+            error("failed to clone prezus/skills")
+            return 1
+        }
+    }
+    let has_pi = is_directory(m.in_home(".pi/agent"))
+    let targets: Vec<str> = [m.agents_skills(), m.claude_skills()]
+    if has_pi { targets.push(m.pi_skills()) }
+    let shared = false
+    for t in targets { if skill_entries(t, m.skills_src)?.any({ e => e.foreign }) { shared = true } }
+
+    if !shared {
+        place_link(m.agents_skills(), m.skills_src)?
+        place_link(m.claude_skills(), m.agents_skills())?
+        if has_pi { place_link(m.pi_skills(), m.agents_skills())? }
+        let _ = skills_status(m)?
+        let ok = (link_target(m.agents_skills()) ?? "") == m.skills_src && (link_target(m.claude_skills()) ?? "") == m.agents_skills()
+        return if ok { 0 } else { 1 }
+    }
+    info("another provider has skills here — merging instead of replacing")
+    for dir in targets {
+        let r = merge_skills(dir, m.skills_src)?
+        let line = "$dir — ${r.linked.len()} linked"
+        if r.kept.len() > 0 { line.push(", ${r.kept.len()} preserved") }
+        if r.pruned.len() > 0 { line.push(", ${r.pruned.len()} pruned") }
+        success(line)
+        if r.kept.len() > 0 { raw("      kept: ${joined(r.kept, ", ")}") }
+    }
+    let _ = skills_status(m)?
+    0
+}
+
+pub struct Vendor { source: str, commit: str, on: str }
+
+/// The skills repo's record of vendored sources. `None` when it cannot be read.
+pub fn vendors(text: str) -> Option<Vec<Vendor>> {
+    let .Some(v) = json(text) else { return .None }
+    let .Some(list) = json_field(v, "vendors") else { return .None }
+    if !list.is_array() { return .None }
+    let out: Vec<Vendor> = []
+    for x in json_items(list) {
+        let .Some(source) = json_text(x, "source") else { return .None }
+        let .Some(commit) = json_text(x, "pinnedCommit") else { return .None }
+        let .Some(on) = json_text(x, "vendoredOn") else { return .None }
+        out.push(Vendor { source, commit: first_chars(commit, 10), on })
+    }
+    .Some(out)
+}
+
+priv fn skills_status(m: Machine) -> u8 needs { Screen, std.sys.Fs } fails { std.sys.IoError } {
+    let count: u64 = 0
+    for e in std.sys.Fs.list(m.skills_src) ?? [] { if e.kind is .Dir { count += 1 } }
+    info("skills source: ${m.skills_src} ($count skills)")
+    show_skills(m, "~/.agents/skills", m.agents_skills())?
+    show_skills(m, "~/.claude/skills", m.claude_skills())?
+    if is_directory(m.in_home(".pi/agent")) { show_skills(m, "~/.pi/agent/skills", m.pi_skills())? }
+    if read_file(std.path.join(m.skills_repo, "vendor-manifest.json"))? is .Some(text) {
+        if vendors(text) is .Some(list) {
+            for v in list { raw("  vendored: ${v.source} @ ${v.commit} (${v.on})") }
+        } else {
+            warning("  vendor-manifest.json is unreadable")
+        }
+    }
+    0
+}
+
+priv fn show_skills(m: Machine, label: str, path: str) needs { Screen, std.sys.Fs } fails { std.sys.IoError } {
+    if link_target(path) is .Some(t) { return raw("  $label → $t") }
+    let entries = skill_entries(path, m.skills_src)?
+    if entries.len() == 0 { return raw("  $label → (not linked)") }
+    let theirs: Vec<str> = []
+    for e in entries { if e.foreign { theirs.push(e.name.clone()) } }
+    raw("  $label → merged dir: ${entries.len() - theirs.len()} ours · ${theirs.len()} from other providers")
+    if theirs.len() > 0 { raw("      ${joined(theirs, ", ")}") }
+}
+
+pub fn skills(m: Machine, args: Vec<str>) -> u8
+    needs { Vars, Screen, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let sub = if args.len() > 0 { args[0].clone() } else { "status" }
+    match sub {
+        "install" => install_skills(m)?,
+        "status" => skills_status(m)?,
+        _ => {
+            error("usage: dotfiles skills {install|status}")
+            1
+        },
+    }
+}

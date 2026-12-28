@@ -1,0 +1,46 @@
+/// Key presses in one form that means the same on macOS and Linux: `Ctrl+Alt+Shift+Meta+KeyT`, always in
+/// that order, so two chords are equal exactly when their text is. Meta is Command on one and Super on the other.
+namespace dotfiles
+
+const MODIFIERS: [str; 4] = ["Ctrl", "Alt", "Shift", "Meta"]
+
+/// Which modifier a physical key is, or "" for any other key.
+pub fn modifier_of(code: str) -> str {
+    match code {
+        "ControlLeft" | "ControlRight" => "Ctrl",
+        "AltLeft" | "AltRight" => "Alt",
+        "ShiftLeft" | "ShiftRight" => "Shift",
+        "MetaLeft" | "MetaRight" => "Meta",
+        _ => "",
+    }
+}
+
+/// A modifier pressed alone is a chord too: it is how someone checks what a remapped key now sends.
+pub fn chord_of(code: str, held: Vec<str>) -> str {
+    let own = modifier_of(code)
+    let parts: Vec<str> = []
+    for m in MODIFIERS { if held.contains(m) || own == m { parts.push(m.clone()) } }
+    if own == "" { parts.push(code.clone()) }
+    joined(parts, "+")
+}
+
+/// The chord as the platform's own menus write it: `⌘T` or `Super+T`.
+pub fn describe_chord(chord: str, p: Platform) -> str {
+    let mac = p == .Darwin
+    let out: Vec<str> = []
+    let parts = chord.split("+")
+    for i in 0..parts.len() {
+        let x = parts[i].clone()
+        let last = i + 1 == parts.len()
+        out.push(match x {
+            "Ctrl" => if mac { "⌃" } else { "Ctrl" },
+            "Alt" => if mac { "⌥" } else { "Alt" },
+            "Shift" => if mac { "⇧" } else { "Shift" },
+            "Meta" => if mac { "⌘" } else { "Super" },
+            _ => if !last { continue } else if x.starts_with("Key") { x[3..].clone() }
+                else if x.starts_with("Digit") || x.starts_with("Arrow") { x[5..].clone() }
+                else { x },
+        })
+    }
+    joined(out, if mac { "" } else { "+" })
+}

@@ -1,0 +1,39 @@
+/// Administrator rights, asked for once and kept warm.
+namespace dotfiles
+
+/// macOS forgets a sudo ticket after five minutes, far less than a fresh install takes.
+const SUDO_REFRESH_MS: i64 = 60_000
+
+/// Runs `body` with a sudo ticket that stays valid, saying `reason` when it has to ask. Without a
+/// ticket `body` still runs, and its children ask for themselves.
+pub fn with_sudo<R>(reason: str, body: () -> R) -> R
+    needs { Vars, Screen, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    if !Screen.one_terminal() {
+        // each child in the app has its own terminal and asks in the window
+        info(reason)
+        return body()
+    }
+    if !warm_sudo(reason) { return body() }
+    scope {
+        let keeper = fork { keep_sudo() }
+        let out = body()
+        std.tasks.Task.cancel(move keeper)
+        out
+    }
+}
+
+priv fn warm_sudo(reason: str) -> bool needs { Vars, Screen, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if has_ticket() { return true }
+    if !std.sys.Stdio.is_tty(0) { return false }
+    // sudo prints the reason itself, on the terminal it reads from
+    if Screen.run(["/usr/bin/sudo", "-v", "-p", "$reason\nPassword for %p: "], "", true) == 0 { return true }
+    warning("No administrator rights — Homebrew will ask for your password itself")
+    false
+}
+
+/// Checks and refreshes. Never prompts.
+priv fn has_ticket() -> bool needs { Vars, std.sys.Fs, std.sys.Process } { probe(["/usr/bin/sudo", "-n", "-v"]).ok() }
+
+priv fn keep_sudo() needs { Vars, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    while (try std.tasks.sleep(std.time.millis(SUDO_REFRESH_MS))).is_ok() { let _ = has_ticket() }
+}

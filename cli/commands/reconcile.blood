@@ -1,0 +1,144 @@
+/// `dotfiles reconcile`: settle each difference between this machine and the package manifests.
+///
+/// Not a wrapper around `brew bundle cleanup`, which removes everything undeclared and cannot ask. Only
+/// the packages shown are touched. Dependencies left behind are for `brew autoremove`, which is suggested.
+namespace dotfiles
+
+pub struct DriftRow {
+    id: str,
+    group: str,
+    /// Safest first, because the first is the default.
+    choices: Vec<str>,
+    chosen: str,
+}
+
+/// Bash glob matching: `*` is any run of characters, `?` is one.
+pub fn glob_matches(pattern: str, text: str) -> bool {
+    let p: Vec<std.text.Char> = []
+    for c in pattern.chars() { p.push(c) }
+    let t: Vec<std.text.Char> = []
+    for c in text.chars() { t.push(c) }
+    let i: u64 = 0
+    let j: u64 = 0
+    let star: Option<u64> = .None
+    let resume: u64 = 0
+    while j < t.len() {
+        if i < p.len() && p[i] == '*' {
+            star = .Some(i)
+            resume = j
+            i += 1
+        } else if i < p.len() && (p[i] == '?' || p[i] == t[j]) {
+            i += 1
+            j += 1
+        } else if star is .Some(s) {
+            i = s + 1
+            resume += 1
+            j = resume
+        } else {
+            return false
+        }
+    }
+    while i < p.len() && p[i] == '*' { i += 1 }
+    i == p.len()
+}
+
+pub fn without_ignored(m: Machine, lines: Vec<str>) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let globs = listed(read_file(ignore_file(m))? ?? "")
+    lines.filter { l => !globs.any({ g => glob_matches(g, l) }) }
+}
+
+/// Installed by hand, not declared, not the OS's own, not ignored.
+pub fn undeclared_packages(m: Machine, installed: Vec<str>, declared: Vec<str>) -> Vec<str>
+    needs { Vars, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let base = baseline_packages(m)?
+    without_ignored(m, installed.filter { l => !declared.contains(l) && !base.contains(l) })?
+}
+
+/// `None`, after saying why, when the difference cannot be worked out.
+pub fn drift_rows(m: Machine) -> Option<Vec<DriftRow>> needs { Vars, Screen, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let declared = declared_packages(m)?
+    if declared.len() == 0 {
+        error("No ${joined(manifests(m).map { f => "packages/$f" }, " or ")}")
+        return .None
+    }
+    let installed = installed_packages(m)?
+    if installed.len() == 0 {
+        error("could not read ${manager_label(m)} state")
+        return .None
+    }
+    let out: Vec<DriftRow> = []
+    for id in undeclared_packages(m, installed, declared)? {
+        out.push(DriftRow { id: id.clone(), group: "INSTALLED, NOT DECLARED", choices: ["keep", "remove", "ignore"], chosen: "keep" })
+    }
+    let base = baseline_packages(m)?
+    for id in without_ignored(m, declared.filter { l => !installed.contains(l) || base.contains(l) })? {
+        out.push(DriftRow { id: id.clone(), group: "DECLARED, NOT INSTALLED", choices: ["install", "undeclare"], chosen: "install" })
+    }
+    .Some(out)
+}
+
+pub fn reconcile(m: Machine, look: Look) -> u8 needs { Vars, Screen, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    header("Reconcile")
+    info("Reading installed packages...")
+    let .Some(rows) = drift_rows(m)? else { return 1 }
+    if rows.len() == 0 {
+        success("no drift — this machine matches packages/bundle")
+        return 0
+    }
+    // Every choice is a question, so without anyone to answer there is nothing sensible to do.
+    let _ = look
+    warning("${rows.len()} mismatch(es) — run on a terminal to resolve them:")
+    for r in rows { info("    ${r.id}  (${std.text.lower(r.group)})") }
+    1
+}
+
+priv fn chosen(rows: Vec<DriftRow>, what: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in rows { if r.chosen == what { out.push(r.id.clone()) } }
+    out
+}
+
+/// Carries out the choices. Manifest edits come first and are kept even when the uninstalls are declined.
+pub fn apply_reconcile(m: Machine, rows: Vec<DriftRow>) -> u8 needs { Vars, Screen, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let label = joined(manifests(m).map { f => "packages/$f" }, "/")
+    let keep = chosen(rows, "keep")
+    let ignore = chosen(rows, "ignore")
+    let remove = chosen(rows, "remove")
+    let install = chosen(rows, "install")
+    let undeclare = chosen(rows, "undeclare")
+    declare_packages(m, keep)?
+    undeclare_packages(m, undeclare)?
+    append_ignored(m, ignore)?
+    if keep.len() > 0 { success("declared ${keep.len()} in $label") }
+    if undeclare.len() > 0 { success("undeclared ${undeclare.len()} from $label") }
+    if ignore.len() > 0 { success("added ${ignore.len()} to packages/${base_name(ignore_file(m))}") }
+    if install.len() > 0 { info("installing ${install.len()}...") }
+    for l in install {
+        if install_command(l) is .Some(argv) && Screen.run(argv, "", true) != 0 { warning("failed to install $l") }
+    }
+
+    if remove.len() == 0 {
+        success("reconciled — no uninstalls requested")
+        return 0
+    }
+    warning("About to uninstall ${remove.len()} package(s):")
+    for l in remove { info("    $l") }
+    if !Screen.confirm("Uninstall these?", false) {
+        info("skipped uninstalls — manifest changes above were kept")
+        return 0
+    }
+    let failed: u64 = 0
+    for l in remove {
+        if uninstall_command(l) is .Some(argv) && Screen.run(argv, "", true) != 0 {
+            warning("failed to uninstall $l")
+            failed += 1
+        }
+    }
+    if failed > 0 {
+        error("$failed of ${remove.len()} uninstalls failed")
+        return 1
+    }
+    success("uninstalled ${remove.len()}")
+    info("Dependencies orphaned by these removals: ${if m.is_darwin() { "brew autoremove" } else { "pacman -Qdtq | sudo pacman -Rns -" }}")
+    0
+}

@@ -1,0 +1,59 @@
+/// `dotfiles ssh`: keep our managed block in ~/.ssh/config. Everything outside the markers stays as it
+/// is, including the OrbStack `Include` at the top. Enabling 1Password's agent itself is a GUI switch.
+namespace dotfiles
+
+/// - The legacy work hardware needs SHA-1 key exchange. Its subnets are the employer's, so they live in
+///   an untracked file. ssh skips a missing Include. It must never cover the homelab.
+/// - HOST.rex goes through its Rex connection (home/.local/bin/rex-ssh-proxy). Rex authenticates the
+///   tunnel, so trusting a first host key is safe; a changed one still fails.
+/// - ssh uses the first value it finds, so the ML-KEM preference must come after the work include.
+pub fn ssh_block(socket: str) -> Vec<str> {
+    [
+        "Host *",
+        "    IdentityAgent \"${socket}\"",
+        "    PubkeyAcceptedAlgorithms +ssh-rsa",
+        "    HostKeyAlgorithms +ssh-rsa",
+        "    SetEnv TERM=xterm-256color",
+        "",
+        "Include ~/.ssh/config.d/legacy-kex",
+        "",
+        "Host *.rex",
+        "    ProxyCommand ~/.local/bin/rex-ssh-proxy %h %p",
+        "    StrictHostKeyChecking accept-new",
+        "    ControlMaster auto",
+        "    ControlPath ~/.ssh/cm-%C",
+        "    ControlPersist 2m",
+        "",
+        "Match all",
+        "    KexAlgorithms ^mlkem768x25519-sha256",
+    ]
+}
+
+/// This CLI was once called `dot`. A block written then is still ours to replace, so keep this.
+pub fn update_ssh_config(config: str, socket: str) -> str fails { BadMarkers } {
+    let old = Markers { begin: "# >>> dot managed ssh >>>", end: "# <<< dot managed ssh <<<" }
+    apply_managed_block(config, ssh_block(socket), Markers.named("ssh"), [old])?
+}
+
+pub fn ssh(m: Machine) -> u8 needs { Screen, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = m.in_home(".ssh")
+    let path = "$dir/config"
+    std.sys.Fs.make_dir_all(dir)?
+    set_mode(dir, 448)?
+    let before = read_file(path)? ?? ""
+    let after = try { update_ssh_config(before, m.op_agent_sock())? } catch {
+        BadMarkers { why } => {
+            report_bad_markers(path, BadMarkers { why: why.clone() })
+            return 1
+        },
+    }
+    write_file(path, after)?
+    set_mode(path, 384)?
+    success("SSH config maintained (1Password agent + legacy-host compat)")
+    if is_socket(m.op_agent_sock()) {
+        success("1Password SSH agent socket present")
+    } else {
+        warning("Agent socket missing — enable 1Password ▸ Settings ▸ Developer ▸ 'Use the SSH agent'")
+    }
+    0
+}

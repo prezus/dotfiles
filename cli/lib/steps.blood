@@ -1,0 +1,43 @@
+/// Runs named steps in order, which is what `init` and `update` are.
+namespace dotfiles
+
+pub struct Step {
+    id: str,
+    title: str,
+    /// Nothing after this one can work without it, so its failure stops the run.
+    needed: bool = false,
+}
+
+pub struct StepsResult {
+    incomplete: Vec<str>,
+    stopped_at: Option<str>,
+    skipped: Vec<str>,
+}
+
+/// `report` prints how each step ended; without it only the incomplete ones are named.
+pub fn run_steps(steps: Vec<Step>, report: bool, run: str -> StepOutcome) -> StepsResult needs { Screen } {
+    let out = StepsResult { incomplete: [], stopped_at: .None, skipped: [] }
+    for i in 0..steps.len() {
+        let s = steps[i].clone()
+        if out.stopped_at.is_some() {
+            out.skipped.push(s.title)
+            continue
+        }
+        Screen.step(i, steps.len(), s.title)
+        header("[${i + 1}/${steps.len()}] ${s.title}")
+        let r = run(s.id)
+        let line = if r.detail == "" { s.title.clone() } else { "${s.title} — ${r.detail}" }
+        if r.ok {
+            if report { success(line) }
+        } else if s.needed {
+            if report { error(line) }
+            out.stopped_at = .Some(s.title.clone())
+        } else {
+            warning(if report { line } else { "${s.title} incomplete" })
+            out.incomplete.push(s.title.clone())
+        }
+    }
+    out
+}
+
+pub fn outcome(code: u8) -> StepOutcome { StepOutcome { ok: code == 0 } }

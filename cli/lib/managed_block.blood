@@ -1,0 +1,55 @@
+/// A marked block inside a file someone else owns, replaced on every run.
+namespace dotfiles
+
+pub struct Markers { begin: str, end: str }
+
+/// Markers that cannot be paired up. Stripping such a file would delete lines the user wrote.
+@derive(Eq)
+pub struct BadMarkers { why: str }
+
+pub fn Markers.named(name: str) -> Markers {
+    Markers { begin: "# >>> dotfiles managed $name >>>", end: "# <<< dotfiles managed $name <<<" }
+}
+
+pub fn strip_managed_block(config: str, known: Vec<Markers>) -> str fails { BadMarkers } {
+    let out: Vec<str> = []
+    let end = ""
+    let opened: u64 = 0
+    let n: u64 = 0
+    for line in config.split("\n") {
+        n += 1
+        if opened > 0 {
+            if line == end {
+                opened = 0
+            } else if known.any({ k => k.begin == line || k.end == line }) {
+                fail BadMarkers { why: "line $n: \"$line\" is inside the block opened on line $opened" }
+            }
+            continue
+        }
+        if known.find_index({ k => k.begin == line }) is .Some(i) {
+            end = known[i].end.clone()
+            opened = n
+            continue
+        }
+        if known.any({ k => k.end == line }) { fail BadMarkers { why: "line $n: \"$line\" closes a block that was never opened" } }
+        out.push(line.clone())
+    }
+    if opened > 0 { fail BadMarkers { why: "line $opened: block is never closed by \"$end\"" } }
+    joined(out, "\n")
+}
+
+/// Strips the old block, including any written under `legacy` markers, and appends the new one.
+pub fn apply_managed_block(config: str, body: Vec<str>, markers: Markers, legacy: Vec<Markers>) -> str fails { BadMarkers } {
+    let known: Vec<Markers> = [markers.clone()]
+    for l in legacy { known.push(l.clone()) }
+    let kept = strip_managed_block(config, known)?
+    let n = kept.len()
+    while n > 0 && kept.byte(n - 1) == '\n' { n -= 1 }
+    let prefix = if n == 0 { "" } else { "${kept[..n]}\n" }
+    "$prefix${markers.begin}\n${joined(body, "\n")}\n${markers.end}\n"
+}
+
+/// Said when `path` was refused. Nothing has been written at that point.
+pub fn report_bad_markers(path: str, e: BadMarkers) needs { Screen } {
+    error("$path: ${e.why}. Not written. Fix the markers by hand, then re-run.")
+}

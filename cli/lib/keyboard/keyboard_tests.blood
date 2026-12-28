@@ -1,0 +1,65 @@
+namespace dotfiles
+
+priv fn event(kind: u8, code: u8, value: u8) -> Vec<u8> {
+    let b: Vec<u8> = Vec.filled<u8>(24, 0)
+    b[16] = kind
+    b[18] = code
+    b[20] = value
+    b
+}
+
+test "chords have one order, and a lone modifier is a chord" {
+    assert chord_of("KeyT", ["Meta", "Ctrl"]) == "Ctrl+Meta+KeyT"
+    assert chord_of("MetaLeft", []) == "Meta"
+    assert describe_chord("Shift+Meta+KeyT", .Darwin) == "⇧⌘T"
+    assert describe_chord("Meta+Digit1", .Linux) == "Super+1"
+    assert describe_chord("Ctrl+Meta", .Linux) == "Ctrl+Super"
+}
+
+test "a record split over two reads is decoded once, whole" {
+    // Meta down, T down, Meta up, T up
+    let all: Vec<u8> = []
+    for e in [event(1, 125, 1), event(0, 0, 0), event(1, 20, 1), event(1, 125, 0), event(1, 20, 0)] { for b in e { all.push(b) } }
+    let d = KeyDecoder {}
+    let got = d.feed(all.view_of()[..61])
+    for p in d.feed(all.view_of()[61..]) { got.push(p.clone()) }
+    let seen = joined(got.map { p => "${p.phase} ${p.chord}" }, ", ")
+    assert seen == "press Meta, press Meta+KeyT, release Meta, release KeyT"
+}
+
+test "values the kernel does not document are ignored" {
+    let odd = event(1, 20, 1)
+    odd[22] = 1
+    let d = KeyDecoder {}
+    assert d.feed(odd).len() == 0
+    assert d.feed(event(1, 20, 3)).len() == 0
+    assert d.feed(event(1, 20, 2))[0].phase == "repeat"
+    assert d.feed(event(1, 250, 1))[0].code == "Unknown(250)"
+}
+
+test "keyboard names lose the serial and the doubled maker" {
+    assert keyboard_name("usb-Wooting_Wooting_60HE+_A02B2438W05T01100S01H35486-if01-event-kbd") == "Wooting 60HE+"
+    assert keyboard_name("usb-Endgame_Gear_Endgame_Gear_OP1-event-kbd") == "Endgame Gear OP1"
+}
+
+test "a request waits for its whole body" {
+    let head = "POST /record HTTP/1.1\r\nHost: localhost:80\r\nOrigin: http://localhost:80\r\nContent-Length: 4\r\n\r\n"
+    assert parse_request("${head}ab").is_none()
+    let .Some(r) = parse_request("${head}abcd") else { fail std.NotFound {} }
+    assert r.body == "abcd"
+    assert r.trusted(80)
+    assert !r.trusted(81)
+}
+
+test "another site's page is not trusted" {
+    let .Some(r) = parse_request("GET /ws HTTP/1.1\r\nHost: localhost:80\r\nOrigin: https://evil.example\r\n\r\n") else { fail std.NotFound {} }
+    assert !r.trusted(80)
+}
+
+test "the WebSocket answer is the one the RFC gives" {
+    assert ws_accept("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+}
+
+test "times keep their milliseconds" {
+    assert iso_time(1_700_000_000_007_000_000) == "2023-11-14T22:13:20.007Z"
+}

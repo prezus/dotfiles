@@ -168,7 +168,7 @@ const codex: Client = {
 
 export const CLIENTS: readonly Client[] = [claude, codex]
 
-/** One line per client and server, for `status` and doctor. */
+/** One line per client and server, for `status`. */
 export type Row = { readonly client: string; readonly server: McpServer; readonly state: ServerState | "no-client" }
 
 export async function inspect(servers: readonly McpServer[]): Promise<Row[]> {

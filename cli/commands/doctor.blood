@@ -1,0 +1,516 @@
+/// `dotfiles doctor`: the health checks as data. The plain report and the full-screen panel are two
+/// views of the same results.
+namespace dotfiles
+
+@derive(Copy, Eq)
+pub enum Status { Ok, Warn, Fail, Info }
+
+pub struct Extra { level: Level, text: str }
+
+/// An empty message means the check does not apply to this machine, and nothing is shown.
+pub struct Finding { status: Status, message: str, extra: Vec<Extra> = [] }
+
+pub struct Check {
+    id: str,
+    section: str,
+    label: str,
+    /// A failure counts toward the exit code.
+    critical: bool = false,
+    only: Option<Platform> = .None,
+}
+
+const SECTIONS: [str; 6] = ["Tooling", "Shell", "Skills", "Security", "Packages", "Environment"]
+
+pub fn doctor_checks(m: Machine) -> Vec<Check> {
+    let all: Vec<Check> = [
+        Check { id: "brew", section: "Tooling", label: "Homebrew", critical: true, only: .Some(.Darwin) },
+        Check { id: "pacman", section: "Tooling", label: "pacman", critical: true, only: .Some(.Linux) },
+        Check { id: "yay", section: "Tooling", label: "yay", only: .Some(.Linux) },
+        Check { id: "stow", section: "Tooling", label: "GNU Stow", critical: true },
+        Check { id: "git", section: "Tooling", label: "git", critical: true },
+        Check { id: "node", section: "Tooling", label: "node" },
+        Check { id: "bun", section: "Tooling", label: "bun" },
+        Check { id: "rustup", section: "Tooling", label: "rustup" },
+        Check { id: "go", section: "Tooling", label: "go" },
+        Check { id: "mise", section: "Tooling", label: "mise" },
+        Check { id: "agent-pi", section: "Tooling", label: "Pi" },
+        Check { id: "agent-opencode", section: "Tooling", label: "OpenCode" },
+        Check { id: "fish", section: "Shell", label: "fish", critical: true },
+        Check { id: "fisher", section: "Shell", label: "fisher" },
+        Check { id: "login-shell", section: "Shell", label: "login shell" },
+        Check { id: "fish-completions", section: "Shell", label: "fish completions" },
+        Check { id: "skills-agents", section: "Skills", label: "~/.agents/skills" },
+        Check { id: "skills-claude", section: "Skills", label: "~/.claude/skills" },
+        Check { id: "skills-pi", section: "Skills", label: "~/.pi/agent/skills" },
+        Check { id: "skills-vendored", section: "Skills", label: "vendored" },
+        Check { id: "skills-integrity", section: "Skills", label: "vendored integrity" },
+        Check { id: "1password", section: "Security", label: "1Password SSH agent" },
+        Check { id: "git-signing", section: "Security", label: "git signing" },
+        Check { id: "repo-hooks", section: "Security", label: "repo hooks" },
+        Check { id: "missing-packages", section: "Packages", label: "declared packages" },
+        Check { id: "untracked-packages", section: "Packages", label: manifests(m)[0].clone() },
+        Check { id: "brew-taps", section: "Packages", label: "tap remotes", only: .Some(.Darwin) },
+        Check { id: "cargo-tools", section: "Packages", label: "packages/cargo.txt" },
+        Check { id: "go-tools", section: "Packages", label: "packages/go.txt" },
+        Check { id: "pwsh-modules", section: "Packages", label: "packages/pwsh.txt", only: .Some(.Darwin) },
+        Check { id: "bun-globals", section: "Packages", label: "packages/bun-global.txt" },
+        Check { id: "path", section: "Environment", label: "dotfiles on PATH" },
+        Check { id: "esp-toolchain", section: "Environment", label: "ESP toolchain" },
+        Check { id: "stow-tree", section: "Environment", label: "stow tree" },
+        Check { id: "stow-drift", section: "Environment", label: "stow drift" },
+        Check { id: "broken-symlinks", section: "Environment", label: "broken symlinks" },
+        Check { id: "omarchy", section: "Environment", label: "Omarchy", only: .Some(.Linux) },
+        Check { id: "hyprland-config", section: "Environment", label: "Hyprland config", only: .Some(.Linux) },
+        Check { id: "terminal-theme-include", section: "Environment", label: "terminal theming", only: .Some(.Linux) },
+    ]
+    all.filter { c => c.only.is_none() || c.only == .Some(m.platform) }
+}
+
+priv fn ok(message: str) -> Finding { Finding { status: .Ok, message: message.clone() } }
+
+priv fn warn(message: str) -> Finding { Finding { status: .Warn, message: message.clone() } }
+
+priv fn note(message: str) -> Finding { Finding { status: .Info, message: message.clone() } }
+
+priv fn not_here() -> Finding { note("") }
+
+/// `message`, with one indented line per item.
+priv fn listing(status: Status, message: str, items: Vec<str>) -> Finding {
+    Finding { status, message: message.clone(), extra: items.map { i => Extra { level: .Raw, text: "    $i" } } }
+}
+
+priv fn out_of(argv: Vec<str>) -> str needs { Vars, std.sys.Fs, std.sys.Process } { probe(argv).stdout }
+
+/// Runs one check. A check that breaks is a failed check, never a crash.
+pub fn run_check(m: Machine, c: Check) -> Finding needs { Vars, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    try { find(m, c.id)? } catch {
+        err => Finding { status: .Fail, message: "${c.label} — check failed: $err" },
+    }
+}
+
+priv fn find(m: Machine, id: str) -> Finding
+    needs { Vars, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    match id {
+        "brew" => {
+            let .Some(path) = which("brew") else { return Finding { status: .Fail, message: "Homebrew — missing" } }
+            ok("Homebrew — ${first_line(out_of(["brew", "--version"]))} ($path)")
+        },
+        "pacman" => {
+            if !has_command("pacman") { return Finding { status: .Fail, message: "pacman — missing" } }
+            let n = filled_lines(out_of(["pacman", "-Qqe"])).len()
+            ok("pacman — ${first_version(out_of(["pacman", "--version"]))} · $n explicit package(s)")
+        },
+        "yay" => {
+            if !has_command("yay") { return warn("yay — not installed (dotfiles pacman)") }
+            ok("yay — ${first_version(out_of(["yay", "--version"]))}")
+        },
+        "stow" => {
+            if !has_command("stow") { return Finding { status: .Fail, message: "GNU Stow — missing (${install_hint(m, "stow")})" } }
+            ok("GNU Stow — ${first_version(out_of(["stow", "--version"]))}")
+        },
+        "git" => {
+            if !has_command("git") { return Finding { status: .Fail, message: "git — missing" } }
+            ok("git — ${first_version(out_of(["git", "--version"]))}")
+        },
+        "node" => find_node(),
+        "bun" => {
+            if !has_command("bun") { return warn("bun — missing") }
+            let n = std.text.count(out_of(["bun", "pm", "ls", "-g"]), "── ")
+            ok("bun — v${out_of(["bun", "--version"]).trim()} · $n global(s)")
+        },
+        "rustup" => {
+            if !has_command("rustup") { return warn("rustup — not installed (dotfiles rust)") }
+            let n = filled_lines(out_of(["rustup", "toolchain", "list"])).len()
+            ok("rustup — rustc ${first_version(out_of(["rustc", "--version"]))} · $n toolchain(s)")
+        },
+        "go" => {
+            if !has_command("go") { return warn("go — missing") }
+            ok("go — ${capture(out_of(["go", "version"]), "(go[0-9.]+)") ?? "undefined"}")
+        },
+        "mise" => find_mise(m),
+        "agent-pi" => find_pi(m),
+        "agent-opencode" => {
+            let .Some(path) = which("opencode") else { return warn("OpenCode — missing (brew install opencode)") }
+            ok("OpenCode — ${version_or_installed("opencode")} ($path)")
+        },
+        "fish" => {
+            let .Some(path) = which("fish") else { return Finding { status: .Fail, message: "fish — missing" } }
+            ok("fish — ${first_version(out_of(["fish", "--version"]))} ($path)")
+        },
+        "fisher" => {
+            // fisher is a fish function; a brew copy would shadow it, so never look for that
+            if !probe(["fish", "-c", "type -q fisher"]).ok() { return warn("fisher — not installed") }
+            ok("fisher — ${listed(read_file(m.in_home_dir(".config/fish/fish_plugins"))? ?? "").len()} plugin(s)")
+        },
+        "login-shell" => find_login_shell(m),
+        "fish-completions" => find_completions(m)?,
+        "skills-agents" => find_skills(m, "~/.agents/skills", m.agents_skills(), m.skills_src)?,
+        "skills-claude" => find_skills(m, "~/.claude/skills", m.claude_skills(), m.agents_skills())?,
+        "skills-pi" => {
+            if !is_directory(m.in_home(".pi/agent")) { return not_here() }
+            find_skills(m, "~/.pi/agent/skills", m.pi_skills(), m.agents_skills())?
+        },
+        "skills-vendored" => {
+            let .Some(text) = read_file(std.path.join(m.skills_repo, "vendor-manifest.json"))? else { return not_here() }
+            let .Some(list) = vendors(text) else { return warn("vendored — vendor-manifest.json unreadable") }
+            let lines = list.map { v => Extra { level: .Raw, text: "${v.source} @ ${v.commit} (${v.on})" } }
+            Finding { status: .Info, message: "vendored: ${list.len()} source(s)", extra: lines }
+        },
+        "skills-integrity" => {
+            let script = std.path.join(m.skills_repo, "scripts/verify-vendored.sh")
+            if !path_exists(script) { return not_here() }
+            if probe([script], m.skills_repo).ok() { return ok("vendored integrity — all hashes match") }
+            warn("vendored integrity — drift detected (cd ${m.skills_repo} && scripts/verify-vendored.sh)")
+        },
+        "1password" => {
+            if is_socket(m.op_agent_sock()) { return ok("1Password SSH agent — socket present") }
+            warn("1Password SSH agent — socket missing (enable in 1Password ▸ Settings ▸ Developer)")
+        },
+        "git-signing" => {
+            let key = out_of(["git", "config", "--get", "user.signingkey"]).trim()
+            if out_of(["git", "config", "--get", "gpg.format"]).trim() != "ssh" || key == "" {
+                return warn("git signing — not configured (needs gpg.format=ssh + user.signingkey)")
+            }
+            let sign = out_of(["git", "config", "--get", "commit.gpgsign"]).trim()
+            Finding {
+                status: .Ok,
+                message: "git signing — ssh · commit.gpgsign=${if sign == "" { "unset" } else { sign }}",
+                extra: [Extra { level: .Info, text: "signing key: ${first_chars(key, 40)}…" }],
+            }
+        },
+        "repo-hooks" => {
+            if out_of(["git", "-C", m.root.clone(), "config", "--local", "--get", "core.hooksPath"]).trim() != HOOKS_PATH {
+                return warn("repo hooks — not wired, commits are not scanned (core.hooksPath ≠ $HOOKS_PATH)")
+            }
+            if !has_command("gitleaks") {
+                return warn("repo hooks — gitleaks missing, so every commit is refused (${install_hint(m, "gitleaks")})")
+            }
+            ok("repo hooks — gitleaks scans each commit and push")
+        },
+        "missing-packages" => {
+            let declared = declared_packages(m)?
+            let have = installed_packages(m)?
+            if declared.len() == 0 || have.len() == 0 { return not_here() }
+            let missing = declared.filter { l => !have.contains(l) }
+            if missing.len() == 0 { return ok("${manifest_label(m)} — all ${declared.len()} declared installed") }
+            listing(.Warn, "${missing.len()} declared package(s) not installed:", missing)
+        },
+        "untracked-packages" => {
+            let declared = declared_packages(m)?
+            if declared.len() == 0 { return not_here() }
+            let have = installed_packages(m)?
+            if have.len() == 0 { return warn("untracked packages — could not read ${manager_label(m)} state") }
+            let extra = undeclared_packages(m, have, declared)?
+            if extra.len() == 0 { return ok("${manifest_label(m)} — no untracked installs") }
+            listing(.Warn, "${extra.len()} installed package(s) missing from ${manifest_label(m)}:", extra)
+        },
+        "brew-taps" => find_taps(m)?,
+        "cargo-tools" => find_manifest(m, "cargo.txt", "cargo")?,
+        "bun-globals" => find_manifest(m, "bun-global.txt", "bun")?,
+        "go-tools" => {
+            let modules = listed(read_file(m.package_file("go.txt"))? ?? "")
+            if modules.len() == 0 { return not_here() }
+            if !has_command("go") { return warn("packages/go.txt — go not available") }
+            // Look where `go install` writes too: a shell started before the first Go tool lacks that directory.
+            let dir = go_bin_dir()
+            let missing: Vec<str> = []
+            for path in modules {
+                let bin = go_binary(path)
+                if !has_command(bin) && !(dir != "" && has_command(std.path.join(dir, bin))) { missing.push(bin) }
+            }
+            if missing.len() == 0 { return ok("packages/go.txt — all ${modules.len()} on PATH") }
+            listing(.Warn, "packages/go.txt — ${missing.len()} of ${modules.len()} not on PATH:", missing)
+        },
+        "pwsh-modules" => find_pwsh(m)?,
+        "path" => {
+            if (Vars.get("PATH") ?? "").split(":").contains(m.root) { return ok("dotfiles on PATH (${m.root})") }
+            warn("dotfiles not on PATH — add ${m.root} (open a new shell after stow)")
+        },
+        "esp-toolchain" => find_esp(m)?,
+        "stow-tree" => {
+            let total: u64 = 0
+            let parts: Vec<str> = []
+            for dir in m.home_dirs() {
+                let n = count_files(dir)
+                total += n
+                parts.push("${base_name(dir)} $n")
+            }
+            note("stow tree: $total tracked files (${joined(parts, ", ")})")
+        },
+        "stow-drift" => {
+            let plan = plan_stow(m.home_dirs(), m.home)?
+            let pending = plan.count(.Create) + plan.count(.Relink)
+            let conflicts = plan.of(.Conflict)
+            if conflicts.len() > 0 {
+                let lines: Vec<str> = []
+                for i in 0..std.num.min(conflicts.len(), 6) { lines.push("${conflicts[i].path} — ${conflicts[i].reason.text()}") }
+                return listing(.Warn, "stow — ${conflicts.len()} conflict(s), $pending link(s) pending (dotfiles stow)", lines)
+            }
+            if pending > 0 { return warn("stow — $pending link(s) not placed (dotfiles stow)") }
+            ok("stow — ${plan.count(.Ok)} link(s) in place")
+        },
+        "broken-symlinks" => {
+            let broken = broken_links(m)
+            if broken.len() == 0 { return ok("no broken symlinks (paths we place)") }
+            listing(.Warn, "${broken.len()} broken symlink(s):", broken)
+        },
+        "omarchy" => {
+            if m.distro != .Omarchy { return not_here() }
+            let version = (read_file("/usr/share/omarchy/version")? ?? "").trim()
+            // `omarchy dev link` moves every default we layer on
+            let dev = if path_exists("/etc/omarchy.conf") { " (dev link mode)" } else { "" }
+            note("Omarchy — ${if version == "" { "?" } else { version }}$dev · ${m.omarchy_path}")
+        },
+        "hyprland-config" => {
+            // Hyprland keeps running on the last good config, so a broken one is invisible until asked
+            let r = probe(["hyprctl", "configerrors"])
+            if !r.ok() { return not_here() }
+            let text = r.stdout.trim()
+            if text == "" || std.text.lower(text).contains("no config errors") { return ok("Hyprland config — no errors") }
+            let lines: Vec<str> = []
+            for l in text.split("\n") { if lines.len() < 8 { lines.push(l.trim()) } }
+            listing(.Warn, "Hyprland reported config errors:", lines)
+        },
+        _ => {
+            if m.distro != .Omarchy { return not_here() }
+            let broken: Vec<str> = []
+            for t in [(".config/ghostty/config", "current/theme/ghostty.conf"), (".config/foot/foot.ini", "current/theme/foot.ini")] {
+                if read_file(m.in_home(t.0))? is .Some(text) && !text.contains(t.1) { broken.push(base_name(t.0)) }
+            }
+            if broken.len() == 0 { return ok("terminal theming — omarchy includes intact") }
+            warn("theme include missing from ${joined(broken, ", ")} — omarchy theme set will not apply")
+        },
+    }
+}
+
+priv fn manifest_label(m: Machine) -> str { joined(manifests(m).map { f => "packages/$f" }, " + ") }
+
+priv fn version_or_installed(bin: str) -> str needs { Vars, std.sys.Fs, std.sys.Process } {
+    let v = first_line(out_of([bin.clone(), "--version"]))
+    if v == "" { "installed" } else { v }
+}
+
+/// The package manager keeps its own Node for other tools, so PATH order alone decides which one runs.
+priv fn find_node() -> Finding needs { Vars, std.sys.Fs, std.sys.Process } {
+    let .Some(path) = which("node") else { return warn("node — missing") }
+    let node = out_of(["node", "--version"]).trim()
+    let message = "node — $node · npm ${out_of(["npm", "--version"]).trim()} ($path)"
+    let mise = probe(["mise", "current", "node"])
+    let want = capture(mise.stdout, "([0-9][^\\s]*)")
+    let got = capture(node, "v?([0-9][^\\s]*)")
+    if mise.ok() && path.contains("/mise/") && want.is_some() && want == got { return ok(message) }
+    let dir = if path.ends_with("/node") { path[..path.len() - 5].clone() } else { path.clone() }
+    Finding {
+        status: .Warn,
+        message,
+        extra: [
+            Extra { level: .Warn, text: "  ↳ NOT mise's node — expected v${want ?? "?"} (mise current node)" },
+            Extra { level: .Warn, text: "     mise is outranked in PATH by $dir" },
+        ],
+    }
+}
+
+/// mise ignores `.node-version` unless node is opted in, and nothing else would notice that reverting.
+priv fn find_mise(m: Machine) -> Finding needs { Vars, std.sys.Fs, std.sys.Process } {
+    if !has_command("mise") { return warn("mise — not installed (${install_hint(m, "mise")})") }
+    let version = first_version(out_of(["mise", "--version"]))
+    let r = probe(["mise", "settings", "get", "idiomatic_version_file_enable_tools"])
+    if r.ok() && r.stdout.contains("node") { return ok("mise — $version · honours .node-version") }
+    Finding {
+        status: .Warn,
+        message: "mise — $version",
+        extra: [Extra { level: .Warn, text: "idiomatic_version_file_enable_tools lacks \"node\" — .node-version files are ignored" }],
+    }
+}
+
+priv fn find_pi(m: Machine) -> Finding needs { Vars, std.sys.Fs, std.sys.Process } {
+    let .Some(path) = which("pi") else { return warn("Pi — missing (brew install pi-coding-agent)") }
+    try {
+        let s = read_pi_settings(m)?
+        let drifted: u64 = 0
+        for list in [s.npm.clone(), s.git.clone()] { for p in list { if pi_mismatch(m, p).is_some() { drifted += 1 } } }
+        if drifted > 0 { return warn("Pi — $drifted plugin(s) missing or off-pin (dotfiles pi install)") }
+        ok("Pi — ${version_or_installed("pi")} · ${s.npm.len() + s.git.len()} plugin(s) ($path)")
+    } catch { BadPiSettings { why } => warn("Pi — $why") }
+}
+
+priv fn find_login_shell(m: Machine) -> Finding needs { Vars, std.sys.Fs, std.sys.Process } {
+    let .Some(shell) = login_shell(m) else { return warn("login shell: could not read the system record") }
+    if !shell.ends_with("fish") { return warn("login shell: $shell — not fish yet (run: dotfiles fish)") }
+    // `$$SHELL` is set once at login, so a new window does not pick up the change
+    let session = Vars.get("SHELL") ?? ""
+    if session.ends_with("fish") { return ok("login shell: fish ($shell)") }
+    warn("login shell: fish, but SHELL=$session until you log out")
+}
+
+/// Completions are generated and gitignored, so git cannot say when a tool update made one stale. Ask the
+/// tool what it would print now.
+priv fn find_completions(m: Machine) -> Finding needs { Vars, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let dir = m.in_home(".config/fish/completions")
+    let ours: Vec<str> = []
+    let shadowed: Vec<str> = []
+    let missing: Vec<str> = []
+    for tool in m.completion_tools() {
+        if !has_command(tool) { continue }
+        let path = "$dir/$tool.fish"
+        if (read_file(path)? ?? "") == "" {
+            missing.push(tool.clone())
+            continue
+        }
+        let leads_to = if link_target(path) is .Some(t) { absolute(dir, t) } else { path }
+        if m.home_dirs().any({ d => leads_to.starts_with(d) }) { ours.push(tool.clone()) } else { shadowed.push(tool.clone()) }
+    }
+    if missing.len() > 0 { return warn("fish completions — missing/empty: ${joined(missing, " ")} (run: dotfiles fish)") }
+    let stale: Vec<str> = []
+    for tool in ours {
+        let r = probe([tool.clone(), "completion", "fish"])
+        if !r.ok() || r.stdout.trim() == "" { continue }
+        let now = read_file(m.in_home_dir(".config/fish/completions/$tool.fish"))? ?? ""
+        if trim_end(now) != trim_end(r.stdout) { stale.push(tool.clone()) }
+    }
+    if stale.len() > 0 {
+        return Finding {
+            status: .Warn,
+            message: "fish completions — stale: ${joined(stale, " ")} (run: dotfiles fish)",
+            extra: [Extra { level: .Info, text: "the tool now emits different completions than the stored copy" }],
+        }
+    }
+    let r = ok("fish completions — ${if ours.len() > 0 { joined(ours, " ") } else { "none" }} present")
+    if shadowed.len() > 0 {
+        r.extra.push(Extra { level: .Info, text: "${joined(shadowed, " ")} shadowed by another provider (not the repo's copy)" })
+    }
+    r
+}
+
+/// One link, or a real directory of links beside another provider's skills: both are right.
+priv fn find_skills(m: Machine, label: str, path: str, want: str) -> Finding needs { std.sys.Fs } fails { std.sys.IoError } {
+    if link_target(path) is .Some(t) {
+        return if t == want { ok("$label → $want") } else { warn("$label → $t (expected $want)") }
+    }
+    let entries = skill_entries(path, m.skills_src)?
+    if entries.len() == 0 { return warn("$label — not linked (dotfiles skills install)") }
+    let theirs = entries.filter({ e => e.foreign }).len()
+    let ours = entries.len() - theirs
+    if ours == 0 {
+        return listing(.Warn, "$label — merged dir, none of ours yet (dotfiles skills install)", ["$theirs from other providers"])
+    }
+    ok("$label — merged: $ours ours · $theirs from other providers")
+}
+
+priv fn find_taps(m: Machine) -> Finding
+    needs { Vars, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    let taps = check_taps(m)?
+    if taps.len() == 0 { return not_here() }
+    let gone = taps.filter { t => t.state == .Gone }
+    let unknown = taps.filter { t => t.state == .Unknown }
+    let extra: Vec<Extra> = []
+    for t in gone {
+        extra.push(Extra { level: .Warn, text: "${t.name} — ${t.remote}: ${t.detail}" })
+        for l in tap_remedy(t) { extra.push(Extra { level: .Raw, text: "    $l" }) }
+    }
+    for t in unknown { extra.push(Extra { level: .Info, text: "${t.name} — not checked: ${t.detail}" }) }
+    if gone.len() > 0 {
+        return Finding { status: .Warn, message: "${gone.len()} tap(s) gone upstream — brew update will fail:", extra }
+    }
+    Finding { status: .Ok, message: "tap remotes — ${taps.len() - unknown.len()} of ${taps.len()} reachable", extra }
+}
+
+/// Is every entry of a language tool manifest installed?
+priv fn find_manifest(m: Machine, file: str, tool: str) -> Finding needs { Vars, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let declared = listed(read_file(m.package_file(file))? ?? "")
+    if declared.len() == 0 { return not_here() }
+    if !has_command(tool) { return warn("packages/$file — $tool not available") }
+    let have: Vec<str> = []
+    if tool == "cargo" {
+        have = installed_crates()
+    } else {
+        let r = probe(["bun", "pm", "ls", "-g"])
+        if r.ok() { for l in r.stdout.split("\n") { if capture(l, "──\\s+(\\S+?)@") is .Some(n) { have.push(n.clone()) } } }
+    }
+    let missing = declared.filter { d => !have.contains(d) }
+    if missing.len() == 0 { return ok("packages/$file — all ${declared.len()} installed") }
+    listing(.Warn, "packages/$file — ${missing.len()} of ${declared.len()} missing:", missing)
+}
+
+priv fn find_pwsh(m: Machine) -> Finding needs { Vars, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let declared = simple_list(read_file(m.package_file("pwsh.txt"))? ?? "")
+    if declared.len() == 0 { return not_here() }
+    if !has_command("pwsh") { return note("packages/pwsh.txt — pwsh not installed") }
+    let .Some(have) = pwsh_installed() else { return warn("packages/pwsh.txt — could not list PowerShell modules") }
+    let d = pwsh_drift(declared, have)
+    let stale = have.filter({ h => h.versions.len() > 1 }).len()
+    if d.missing.len() == 0 && d.untracked.len() == 0 {
+        let old = if stale > 0 { " ($stale with old versions; dotfiles update prunes them)" } else { "" }
+        return ok("packages/pwsh.txt — all ${declared.len()} installed$old")
+    }
+    let lines = d.missing.map { n => "missing   $n" }
+    for n in d.untracked { lines.push("untracked $n  (add to packages/pwsh.txt or uninstall)") }
+    listing(.Warn, "packages/pwsh.txt — ${d.missing.len()} missing, ${d.untracked.len()} untracked:", lines)
+}
+
+/// The version directory the shells pick, which is the last one alphabetically. A smarter rule would
+/// disagree with the shell being checked.
+pub fn newest_esp_dir(names: Vec<str>) -> Option<str> {
+    let v = names.filter { n => n.starts_with("esp-") }
+    v.sort()
+    if v.len() == 0 { .None } else { .Some(v[v.len() - 1].clone()) }
+}
+
+priv fn find_esp(m: Machine) -> Finding needs { Vars, std.sys.Fs } fails { std.sys.IoError } {
+    // most machines have no reason to have it
+    if !is_directory(m.esp_root()) { return not_here() }
+    let root = std.path.join(m.esp_root(), "xtensa-esp-elf")
+    let names: Vec<str> = []
+    for e in std.sys.Fs.list(root) ?? [] { names.push(e.name.clone()) }
+    let bin = "$root/${newest_esp_dir(names) ?? "none"}/xtensa-esp-elf/bin"
+    if !is_directory(bin) {
+        return warn("ESP toolchain — installed, but no xtensa-esp-elf/*/xtensa-esp-elf/bin (rerun espup install)")
+    }
+    if !(Vars.get("PATH") ?? "").split(":").contains(bin) {
+        return warn("ESP toolchain not on PATH — $bin (open a new shell after stow)")
+    }
+    let r = ok("ESP toolchain — $bin")
+    let versions = names.filter({ n => n.starts_with("esp-") }).len()
+    if versions > 1 {
+        r.extra.push(Extra { level: .Warn, text: "  ↳ $versions version dirs under xtensa-esp-elf/ — the shells take the last one alphabetically" })
+    }
+    r
+}
+
+pub struct Checked { check: Check, finding: Finding }
+
+pub fn is_critical(c: Checked) -> bool { c.check.critical && c.finding.status == .Fail }
+
+/// Every check at once, without the ones that do not apply here.
+pub fn run_checks(m: Machine) -> Vec<Checked> needs { Vars, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let checks = doctor_checks(m)
+    let found = std.tasks.par_map_dynamic(checks, 1, { c => run_check(m, c) })
+    let out: Vec<Checked> = []
+    for i in 0..checks.len() {
+        if found[i].message != "" { out.push(Checked { check: checks[i].clone(), finding: found[i].clone() }) }
+    }
+    out
+}
+
+pub fn doctor(m: Machine, look: Look) -> u8 needs { Vars, Screen, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let results = run_checks(m)
+    header("Diagnostics")
+    for section in SECTIONS {
+        let rows = results.filter { r => r.check.section == section }
+        if rows.len() == 0 { continue }
+        raw("\n${look.sgr("1")}$section${look.sgr("0")}")
+        for r in rows {
+            Screen.log(match r.finding.status {
+                .Ok => .Ok,
+                .Warn => .Warn,
+                .Fail => .Error,
+                .Info => .Info,
+            }, r.finding.message)
+            for x in r.finding.extra { Screen.log(x.level, x.text) }
+        }
+    }
+    let critical = results.filter({ r => is_critical(r) }).len()
+    raw("")
+    header(if critical == 0 { "All critical checks passed ✨" } else { "$critical critical issue(s)" })
+    if critical == 0 { 0 } else { 1 }
+}
