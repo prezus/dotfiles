@@ -6,7 +6,8 @@ import { Either, Schema } from "effect"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { HOME, HOME_DIR } from "../lib/env.ts"
-import { commandExists, probe, runInteractiveCode, type RunResult } from "../lib/exec.ts"
+import { commandExists, probe, runInteractiveCode, type RunOptions, type RunResult } from "../lib/exec.ts"
+import { classifyLsRemote, lsRemote } from "../lib/gitremote.ts"
 import { confirm, isInteractive, printError, printInfo, printRaw, printSuccess, printWarning } from "../lib/ui.ts"
 
 const DEFAULT_SETTINGS_PATH = join(HOME_DIR, ".pi", "agent", "settings.json")
@@ -86,7 +87,7 @@ type PiResult<T> =
 /** Process and filesystem operations used by Pi package management. */
 export type PiPluginRuntime = {
   readonly commandExists: (bin: string) => Promise<boolean>
-  readonly probe: (command: string[]) => Promise<RunResult>
+  readonly probe: (command: string[], options?: RunOptions) => Promise<RunResult>
   readonly runInteractiveCode: (command: string[], options?: { cwd?: string }) => Promise<number>
   readonly readFile: (path: string) => Promise<string>
   readonly writeFile: (path: string, contents: string) => Promise<void>
@@ -429,10 +430,10 @@ async function latestVersion(name: string, runtime: PiPluginRuntime): Promise<st
   return Either.isRight(decoded) && EXACT_VERSION.test(decoded.right) ? decoded.right : undefined
 }
 
-/** The newest `vX.Y.Z` release tag upstream, or undefined when it cannot be read. */
+/** The newest `vX.Y.Z` release tag upstream, "gone" when the repo is not there for us, or undefined. */
 async function latestReleaseTag(repo: string, runtime: PiPluginRuntime): Promise<string | undefined> {
-  const result = await runtime.probe(["git", "ls-remote", "--tags", "--refs", `https://${repo}`])
-  if (!result.ok) return undefined
+  const result = await lsRemote(["--tags", "--refs", `https://${repo}`], runtime.probe)
+  if (!result.ok) return classifyLsRemote(result) === "gone" ? "gone" : undefined
   const tags = result.stdout
     .split("\n")
     .map((line) => line.split("refs/tags/")[1]?.trim() ?? "")
@@ -480,6 +481,7 @@ async function update(argv: readonly string[], options: PiPluginOptions): Promis
   }
 
   const available: UpdateCandidate[] = []
+  let gone = false
   for (const plugin of settings.value.plugins) {
     const latest = await latestVersion(plugin.name, runtime)
     if (!latest) {
@@ -493,6 +495,11 @@ async function update(argv: readonly string[], options: PiPluginOptions): Promis
   }
   for (const pkg of settings.value.gitPackages) {
     const latest = await latestReleaseTag(pkg.repo, runtime)
+    if (latest === "gone") {
+      gone = true
+      printWarning(`${pkg.repo} is deleted or private: a new machine cannot install it. Repoint or remove it in Pi's settings.json`)
+      continue
+    }
     if (!latest) {
       printWarning(`Could not look up release tags for ${pkg.repo}`)
       continue
@@ -503,7 +510,8 @@ async function update(argv: readonly string[], options: PiPluginOptions): Promis
     }
   }
   if (available.length === 0) {
-    printSuccess("Pi plugins are up to date")
+    if (gone) printInfo("No updates for the other Pi plugins")
+    else printSuccess("Pi plugins are up to date")
     return 0
   }
 

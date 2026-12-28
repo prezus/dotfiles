@@ -12,7 +12,7 @@
 //   ~/.config/starship/starship.toml -> ../../Projects/dotfiles/home/.config/...
 // i.e. links are RELATIVE to the link's own parent directory, and stow descends
 // through directories that already exist rather than folding them.
-import { lstat, readdir, readlink } from "node:fs/promises"
+import { lstat, readdir, readlink, stat } from "node:fs/promises"
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path"
 import { HOME, HOME_DIR, HOME_DIRS } from "./env.ts"
 
@@ -40,6 +40,8 @@ export type StowAction =
       link: string
       target: string
       reason: ConflictReason
+      /** A real file can still block a package directory, even with --adopt. */
+      adoptable?: boolean
       current?: string
     }
 
@@ -72,7 +74,7 @@ async function sameContent(a: string, b: string): Promise<boolean> {
     // Compare the ACTUAL buffer lengths, not a stat() size taken beforehand.
     // Mutation testing found the earlier version was one early-return away from
     // reporting a truncated file as identical: the byte loop ran to va.length,
-    // so a file that was a prefix of the other compared equal. `reclaim` DELETES
+    // so a file that was a prefix of the other compared equal. Reclaim deletes
     // based on this answer, so it must not depend on a single guard.
     if (va.length !== vb.length) return false
     for (let i = 0; i < va.length; i++) if (va[i] !== vb[i]) return false
@@ -220,7 +222,7 @@ export async function planStowAll(
 
     // lstat follows symlinked parents. Without this branch, a file reached
     // through a folded package directory looks like a byte-identical real file,
-    // and reclaim() unlinks the source file through the parent symlink.
+    // and reclaim would move the source file through the parent symlink.
     if (ancestor) {
       if (!ancestor.owned) {
         actions.push({
@@ -281,7 +283,11 @@ export async function planStowAll(
 
     if (stats.isDirectory() && srcIsDir) return await children()
 
-    if (!stats.isDirectory() && (await sameContent(link, src))) {
+    const sourceFile = srcStats?.isSymbolicLink() && !isAbsolute(await readlink(src))
+      ? await stat(src).catch(() => null)
+      : srcStats
+    const adoptable = stats.isFile() && sourceFile?.isFile()
+    if (adoptable && (await sameContent(link, src))) {
       actions.push({ kind: "reclaim", path: rel, link, target })
       return
     }
@@ -292,6 +298,7 @@ export async function planStowAll(
       link,
       target,
       reason: stats.isDirectory() ? "real-dir" : "real-file",
+      adoptable,
     })
   }
 

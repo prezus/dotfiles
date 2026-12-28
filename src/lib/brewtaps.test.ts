@@ -2,7 +2,8 @@ import { describe, expect, it } from "bun:test"
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { classifyLsRemote, probeRemote, tapRemote } from "./brewtaps.ts"
+import { tapRemote } from "./brewtaps.ts"
+import { classifyLsRemote, lsRemote } from "./gitremote.ts"
 
 // The contract is git's stderr wording, so read it from a real git.
 describe("tap remote probe", () => {
@@ -11,8 +12,8 @@ describe("tap remote probe", () => {
     try {
       const live = join(dir, "live.git")
       await Bun.spawn(["git", "init", "--bare", "-q", live]).exited
-      expect(classifyLsRemote(await probeRemote(live))).toBe("ok")
-      expect(classifyLsRemote(await probeRemote(join(dir, "gone.git")))).toBe("gone")
+      expect(classifyLsRemote(await lsRemote([live, "HEAD"]))).toBe("ok")
+      expect(classifyLsRemote(await lsRemote([join(dir, "gone.git"), "HEAD"]))).toBe("gone")
     } finally {
       await rm(dir, { recursive: true, force: true })
     }

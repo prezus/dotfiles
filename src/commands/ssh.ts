@@ -12,7 +12,7 @@
 import { chmod, mkdir } from "node:fs/promises"
 import { join } from "node:path"
 import { HOME, OP_AGENT_SOCK } from "../lib/env.ts"
-import { stripManagedBlock as strip } from "../lib/managed-block.ts"
+import { applyOrReport, stripManagedBlock as strip } from "../lib/managed-block.ts"
 import { isSocket } from "../lib/fs.ts"
 import { printSuccess, printWarning } from "../lib/ui.ts"
 
@@ -94,7 +94,9 @@ export async function ssh(): Promise<number> {
   const file = Bun.file(configPath)
   const existing = (await file.exists()) ? await file.text() : ""
 
-  await Bun.write(configPath, applyManagedBlock(existing, OP_AGENT_SOCK))
+  const next = applyOrReport(configPath, () => applyManagedBlock(existing, OP_AGENT_SOCK))
+  if (next === null) return 1
+  await Bun.write(configPath, next)
   await chmod(configPath, 0o600)
 
   printSuccess("SSH config maintained (1Password agent + legacy-host compat)")

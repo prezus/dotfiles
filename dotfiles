@@ -36,10 +36,10 @@ if ! command -v bun >/dev/null 2>&1; then
     # long after this, so the curl installer is the only option here.
     if [ "$(uname -s)" = "Darwin" ] && command -v brew >/dev/null 2>&1; then
         echo "bun not found — installing via Homebrew..." >&2
-        brew install oven-sh/bun/bun
+        brew install oven-sh/bun/bun >&2
     else
         echo "bun not found — bootstrapping bun directly..." >&2
-        curl -fsSL https://bun.sh/install | bash
+        curl -fsSL https://bun.sh/install | bash >&2
     fi
     PATH="$HOME/.bun/bin:$PATH"
     export PATH
@@ -48,9 +48,29 @@ fi
 # ─── Egg #2: dependencies ───────────────────────────────────────────
 # A fresh clone has no node_modules. Any command needing them also needs the
 # network, so installing here costs nothing we weren't already paying.
-if [[ ! -d "$DIR/node_modules" ]]; then
+#
+# The stamp is a copy of the bun.lock an install last SUCCEEDED against. A
+# half-finished install (node_modules exists, no stamp) and a pulled bun.lock
+# (contents differ; mtimes mean nothing after a checkout) therefore both retry.
+STAMP="$DIR/node_modules/.dotfiles-bun.lock"
+if ! cmp -s "$DIR/bun.lock" "$STAMP"; then
     echo "installing dotfiles CLI dependencies..." >&2
-    (cd "$DIR" && bun install --frozen-lockfile)
+    rm -f "$STAMP"
+    # Snapshot the lock BEFORE installing: the stamp must be the lock bun read,
+    # not whatever a `git pull` left there while the install was running.
+    SNAPSHOT="$STAMP.$$"
+    trap 'rm -f "$SNAPSHOT"' EXIT
+    mkdir -p "$DIR/node_modules"
+    cp "$DIR/bun.lock" "$SNAPSHOT"
+    # Installers write to stderr only: stdout is the CLI's, and fish completion
+    # reads `dotfiles __commands` from it.
+    (cd "$DIR" && bun install --frozen-lockfile >&2)
+    if ! cmp -s "$DIR/bun.lock" "$SNAPSHOT"; then
+        echo "bun.lock changed during the install — run dotfiles again" >&2
+        exit 1
+    fi
+    mv "$SNAPSHOT" "$STAMP"
+    trap - EXIT
 fi
 
 exec bun "$DIR/src/cli.ts" "$@"

@@ -7,53 +7,20 @@
 // disabled. What the user sees is a Keychain popup, `fatal: failed to get: -128`
 // (errSecUserCanceled) and "tap does not exist". This asks each remote first,
 // with every credential path switched off, so a dead tap is named instead.
-import { probe, type RunResult } from "./exec.ts"
+import { probe } from "./exec.ts"
 import { readBundle } from "./brew.ts"
-
-export type TapState = "ok" | "gone" | "unknown"
+import { classifyLsRemote, lsRemote, type RemoteState } from "./gitremote.ts"
 
 export type TapReport = {
   name: string
   remote: string
-  state: TapState
+  state: RemoteState
   /** git's last stderr line when not ok. */
   detail?: string
   /** Cloned on this machine (vs only declared in the bundle). */
   installed: boolean
   /** packages/bundle lines that reference this tap, for the remedy. */
   bundleLines: string[]
-}
-
-/** git's wording when the server answered and the repo is not there for us. */
-const GONE =
-  /repository not found|could not read username|terminal prompts disabled|authentication failed|returned error: (401|403|404)|does not appear to be a git repository|permission denied \(publickey\)/i
-
-/** Pure: read a `git ls-remote` result. Network trouble is "unknown", never "gone". */
-export function classifyLsRemote(result: Pick<RunResult, "code" | "stderr">): TapState {
-  if (result.code === 0) return "ok"
-  return GONE.test(result.stderr) ? "gone" : "unknown"
-}
-
-/** `git ls-remote` that can neither prompt nor open a Keychain dialog. */
-export function probeRemote(remote: string): Promise<RunResult> {
-  return probe(
-    [
-      "git",
-      "-c", "credential.helper=", // clears Homebrew's system osxkeychain helper
-      "-c", "core.askPass=",
-      "-c", "http.lowSpeedLimit=1000",
-      "-c", "http.lowSpeedTime=15",
-      "ls-remote", "--quiet", remote, "HEAD",
-    ],
-    {
-      extraEnv: {
-        GIT_TERMINAL_PROMPT: "0",
-        GIT_ASKPASS: "",
-        SSH_ASKPASS: "",
-        GIT_SSH_COMMAND: "ssh -o BatchMode=yes -o ConnectTimeout=15",
-      },
-    },
-  )
 }
 
 type TapInfo = { name: string; remote: string | null; official: boolean }
@@ -91,7 +58,7 @@ export async function checkTaps(): Promise<TapReport[]> {
   return Promise.all(
     taps.map(async (tap): Promise<TapReport> => {
       const remote = tap.remote ?? ""
-      const result = await probeRemote(remote)
+      const result = await lsRemote([remote, "HEAD"])
       const state = classifyLsRemote(result)
       const lines = result.stderr.trim().split("\n")
       return {

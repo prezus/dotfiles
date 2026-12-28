@@ -5,31 +5,59 @@
 // those from the package default, and they carry a load-bearing theme include we
 // must not replace. So we don't own the file — we append one include line to it
 // and re-apply after a refresh.
+import { printError } from "./ui.ts"
+
 export type Markers = { begin: string; end: string }
+
+/** Markers we cannot pair up. Stripping such a file would delete lines the user wrote. */
+export class ManagedBlockError extends Error {}
 
 export const markersFor = (name: string): Markers => ({
   begin: `# >>> dotfiles managed ${name} >>>`,
   end: `# <<< dotfiles managed ${name} <<<`,
 })
 
-/** Pure, so idempotency is testable without touching a real config. */
+/**
+ * Pure, so idempotency is testable without touching a real config.
+ * Throws ManagedBlockError on an unterminated block, and on any other known marker
+ * inside an open block: a nested begin, or another pair's end.
+ */
 export function stripManagedBlock(config: string, markers: readonly Markers[]): string {
   const out: string[] = []
-  let closing: string | null = null
+  let open: { end: string; line: number } | null = null
 
-  for (const line of config.split("\n")) {
-    if (closing !== null) {
-      if (line === closing) closing = null
+  for (const [index, line] of config.split("\n").entries()) {
+    if (open !== null) {
+      if (line === open.end) open = null
+      else if (markers.some((m) => m.begin === line || m.end === line)) {
+        throw new ManagedBlockError(
+          `line ${index + 1}: "${line}" is inside the block opened on line ${open.line}`,
+        )
+      }
       continue
     }
     const opened = markers.find((m) => m.begin === line)
     if (opened) {
-      closing = opened.end
+      open = { end: opened.end, line: index + 1 }
       continue
     }
     out.push(line)
   }
+  if (open !== null) {
+    throw new ManagedBlockError(`line ${open.line}: block is never closed by "${open.end}"`)
+  }
   return out.join("\n")
+}
+
+/** `apply()`'s result, or null after reporting why `path` was refused. Call it before writing. */
+export function applyOrReport(path: string, apply: () => string): string | null {
+  try {
+    return apply()
+  } catch (error) {
+    if (!(error instanceof ManagedBlockError)) throw error
+    printError(`${path}: ${error.message}. Not written. Fix the markers by hand, then re-run.`)
+    return null
+  }
 }
 
 /** Strip then append — the whole update, as one pure function. */

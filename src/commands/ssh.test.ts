@@ -30,4 +30,9 @@ describe("managed SSH block", () => {
     expect(applied).toContain("Host myserver")
     expect(applied).toContain(`IdentityAgent "${socket}"`)
   })
+
+  it("rejects a legacy closing marker inside a current block", () => {
+    const mixed = "# >>> dotfiles managed ssh >>>\n# <<< dot managed ssh <<<\nHost keep\n# <<< dotfiles managed ssh <<<"
+    expect(() => applyManagedBlock(mixed, socket)).toThrow()
+  })
 })

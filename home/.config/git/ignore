@@ -182,3 +182,5 @@ terraform.rc
 
 ## S/MIME message
 *.smime
+
+**/.claude/.cc-writes/

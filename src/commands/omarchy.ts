@@ -15,7 +15,7 @@
 // Omarchy has never heard of. A refresh then costs one re-run of this step.
 import { join } from "node:path"
 import { HOME } from "../lib/env.ts"
-import { applyManagedBlock, markersFor } from "../lib/managed-block.ts"
+import { applyManagedBlock, applyOrReport, markersFor } from "../lib/managed-block.ts"
 import { IS_OMARCHY } from "../lib/platform.ts"
 import { printInfo, printSuccess, printWarning } from "../lib/ui.ts"
 
@@ -55,23 +55,27 @@ const THEME_INCLUDES = [
   join(HOME, ".config", "foot", "foot.ini"),
 ]
 
-export async function omarchyIncludes(): Promise<number> {
-  if (!IS_OMARCHY) {
+/** `onOmarchy` is a parameter only so the test can reach the write path on any machine. */
+export async function omarchyIncludes(onOmarchy = IS_OMARCHY): Promise<number> {
+  if (!onOmarchy) {
     printInfo("not Omarchy — nothing to include")
     return 0
   }
 
   let touched = 0
+  let refused = false
   for (const target of TARGETS) {
     const file = Bun.file(target.config)
     if (!(await file.exists())) continue
 
     const current = await file.text()
-    const next = applyManagedBlock(
-      current,
-      [target.line(target.personal)],
-      markersFor(target.markerName),
+    const next = applyOrReport(target.config, () =>
+      applyManagedBlock(current, [target.line(target.personal)], markersFor(target.markerName)),
     )
+    if (next === null) {
+      refused = true
+      continue
+    }
     if (next === current) {
       printSuccess(`${target.config} — include already present`)
       continue
@@ -81,7 +85,7 @@ export async function omarchyIncludes(): Promise<number> {
     touched++
   }
 
-  if (touched === 0) printInfo("terminal includes already up to date")
+  if (touched === 0 && !refused) printInfo("terminal includes already up to date")
 
   // The whole point of the exercise: if this goes missing, theming breaks.
   for (const path of THEME_INCLUDES) {
@@ -91,5 +95,5 @@ export async function omarchyIncludes(): Promise<number> {
       printWarning(`${path} lost its omarchy theme include — omarchy theme set will not apply`)
     }
   }
-  return 0
+  return refused ? 1 : 0
 }

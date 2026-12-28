@@ -119,6 +119,15 @@ export async function updateExtras(runtime: UpdateRuntime = defaultUpdateRuntime
   return failed.length === 0 ? { ok: true } : { ok: false, detail: `failed: ${failed.join(", ")}` }
 }
 
+export async function upgradeHomebrew(
+  runtime: Pick<UpdateRuntime, "runInteractiveCode"> = defaultUpdateRuntime,
+): Promise<StepOutcome> {
+  const updated = await runtime.runInteractiveCode(["brew", "update"])
+  // A cask upgrade can ask for a sudo password, which the output pane would hide.
+  const upgraded = await runtime.runInteractiveCode(["brew", "upgrade"], { needsStdin: true })
+  return { ok: updated === 0 && upgraded === 0 }
+}
+
 /** HEAD before and after a pull, so we can tell whether we rewrote ourselves. */
 async function gitHead(repo: string): Promise<string> {
   return (await probe(["git", "-C", repo, "rev-parse", "HEAD"])).stdout.trim()
@@ -235,9 +244,7 @@ export async function update(argv: string[] = []): Promise<number> {
           }
           return { ok: false, detail: `unreachable tap(s): ${gone.map((t) => t.name).join(", ")} — brew update skipped` }
         }
-        const updated = await runInteractiveCode(["brew", "update"])
-        const upgraded = await runInteractiveCode(["brew", "upgrade"])
-        return { ok: updated === 0 && upgraded === 0 }
+        return await upgradeHomebrew()
       },
     })
   }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test"
-import { updateExtras, type UpdateRuntime } from "./update.ts"
+import { updateExtras, upgradeHomebrew, type UpdateRuntime } from "./update.ts"
 
 describe("language-tool updates", () => {
   it("reports a failed updater after still attempting the remaining tools", async () => {
@@ -20,4 +20,15 @@ describe("language-tool updates", () => {
     expect(attempted).toEqual(["rustup", "bun"])
     expect(outcome).toEqual({ ok: false, detail: "failed: rustup" })
   })
+})
+
+it("lets brew upgrade prompt for sudo on the real terminal", async () => {
+  let canPrompt = false
+  await upgradeHomebrew({
+    runInteractiveCode: async ([tool, action], opts) => {
+      if (tool === "brew" && action === "upgrade") canPrompt = opts?.needsStdin === true
+      return 0
+    },
+  })
+  expect(canPrompt).toBe(true)
 })

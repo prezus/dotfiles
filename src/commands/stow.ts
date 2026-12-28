@@ -3,8 +3,8 @@
 // The plan is computed natively (src/lib/stow.ts); GNU Stow still performs the
 // mutation. Previously a conflict produced stow's own wall of text and you went
 // to read the man page; now the conflicting paths are named up front.
-import { unlink } from "node:fs/promises"
-import { join } from "node:path"
+import { link, mkdtemp, readlink, realpath, rename, rmdir, symlink, unlink } from "node:fs/promises"
+import { dirname, join } from "node:path"
 import { DOTFILES_DIR, HOME, STOW_PACKAGES } from "../lib/env.ts"
 import { IS_DARWIN } from "../lib/platform.ts"
 import { commandExists, runInteractiveCode } from "../lib/exec.ts"
@@ -38,28 +38,56 @@ function renderPlan(plan: StowPlan): void {
   }
 }
 
-/**
- * Remove things that block stow but whose bytes already match ours.
- *
- * This is what lets the CLI stop fighting other providers. OrbStack installs
- * absolute symlinks for the docker/kubectl/orbctl fish completions; our copies
- * come from `<tool> completion fish`, i.e. from OrbStack's own binaries, so the
- * content is identical by construction. Deleting the link loses nothing, and if
- * OrbStack re-adds it later the next run simply reclaims it again.
- *
- * Only ever removes a path the planner proved byte-identical to the repo copy.
- */
-async function reclaim(plan: StowPlan): Promise<number> {
-  let count = 0
-  for (const action of plan.reclaim) {
-    try {
-      await unlink(action.link)
-      count++
-    } catch {
-      printWarning(`could not reclaim ${action.path}`)
-    }
+// Keep the originals until both overlay preparation and restow succeed.
+async function reclaimAndStow(plan: StowPlan, adopt: boolean): Promise<number> {
+  if (!plan.reclaim.length) return applyStow(adopt)
+
+  const dir = await mkdtemp(join(HOME, ".dotfiles-reclaim-")).catch(() => null)
+  if (!dir) {
+    printError("could not create a backup directory for reclaim")
+    return 1
   }
-  return count
+  const saved: { action: StowPlan["reclaim"][number]; backup: string; parent: string }[] = []
+  let code = 1
+  try {
+    for (const action of plan.reclaim) {
+      const backup = join(dir, String(saved.length))
+      try {
+        const parent = await realpath(dirname(action.link))
+        await rename(action.link, backup)
+        saved.push({ action, backup, parent })
+      } catch {
+        printError(`could not reclaim ${action.path}`)
+        return 1
+      }
+    }
+    code = await applyStow(adopt)
+    return code
+  } finally {
+    let reclaimed = 0
+    for (const { action, backup, parent } of saved) {
+      try {
+        // Stow can exit successfully while ignoring files such as .gitignore and *~.
+        if (code === 0 && (await pathExists(action.link))) {
+          reclaimed++
+        } else {
+          // Stow may have folded a parent or populated the path. Never replace a new entry.
+          if ((await realpath(dirname(action.link))) !== parent) {
+            printWarning(`parent changed for ${action.path}; original at ${backup}`)
+            continue
+          }
+          if (action.current !== undefined) await symlink(await readlink(backup), action.link)
+          else await link(backup, action.link)
+          if (code === 0) printWarning(`restored ${action.path} — stow left no replacement`)
+        }
+        await unlink(backup)
+      } catch {
+        printWarning(`kept original ${action.path} at ${backup}`)
+      }
+    }
+    await rmdir(dir).catch(() => printWarning(`reclaim directory retained: ${dir}`))
+    if (reclaimed) printSuccess(`reclaimed ${reclaimed} path(s) with identical content`)
+  }
 }
 
 async function applyStow(adopt: boolean): Promise<number> {
@@ -107,12 +135,10 @@ export async function stow(argv: string[] = []): Promise<number> {
     return plan.conflicts.length === 0 ? 0 : 1
   }
 
-  if (plan.reclaim.length > 0) {
-    const count = await reclaim(plan)
-    printSuccess(`reclaimed ${count} path(s) with identical content`)
+  if (plan.conflicts.some((conflict) => !conflict.adoptable)) {
+    printError("Resolve the conflicts above before stowing; --adopt only handles real files.")
+    return 1
   }
-
-  // Conflicts are exactly what makes real stow fail, so say so before it does.
   if (plan.conflicts.length > 0 && !adopt) {
     printError(`${plan.conflicts.length} conflict(s): real files already exist at those paths.`)
     printInfo(
@@ -121,7 +147,7 @@ export async function stow(argv: string[] = []): Promise<number> {
     return 1
   }
 
-  const code = await applyStow(adopt)
+  const code = await reclaimAndStow(plan, adopt)
   if (code === 0) printSuccess("Dotfiles stowed")
   else printError("stow failed")
   return code

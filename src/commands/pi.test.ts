@@ -17,9 +17,9 @@ const runtimeFor = (
   latest: Readonly<Record<string, string>> = {},
 ): PiPluginRuntime => ({
   commandExists: async (bin) => bin === "bun" || bin === "pi",
-  probe: async (command) => {
+  probe: async (command, options) => {
     // Git checks run for real against the temp clone; only the npm registry is faked.
-    if (command[0] === "git") return await probe(command)
+    if (command[0] === "git") return await probe(command, options)
     const name = command[3] ?? ""
     const version = latest[name]
     return version

@@ -8,10 +8,11 @@
 // Kept in a separate module from checks.ts so the check data stays free of
 // side effects and can be unit-tested without any risk of mutation.
 import { unlink } from "node:fs/promises"
-import { join } from "node:path"
-import { FISH_TOOL_COMPLETIONS, HOME_DIR, PACKAGES_DIR } from "../../lib/env.ts"
+import { basename, join } from "node:path"
+import { DOTFILES_DIR, FISH_TOOL_COMPLETIONS, HOME_DIR } from "../../lib/env.ts"
 import { commandExists, probe, runInteractiveCode, which } from "../../lib/exec.ts"
 import { findBrokenOwnedLinks } from "../../lib/owned.ts"
+import { backend } from "../../lib/pkgbackend.ts"
 import { mcp } from "../mcp.ts"
 import { skills } from "../skills.ts"
 
@@ -22,7 +23,7 @@ export type Fix = {
 }
 
 /**
- * Directives that were deliberately removed from packages/bundle and whose
+ * Directives that were deliberately removed from a package manifest and whose
  * packages are therefore still installed — the drift this fix must NOT undo.
  *
  * Two sources, because a removal is deliberate at every stage of its life:
@@ -40,58 +41,51 @@ export type Fix = {
  * (Seen for real: `c850cfc "Remove unused packages from the bundle"` took out
  * seven entries, and the next doctor fix put all seven straight back.)
  *
- * Normalization matches normalizeBundle's, because the results are compared
- * against it: drop the leading +/-, drop trailing options, so
- * `tap "x", trusted: true` and `tap "x"` compare equal.
+ * The backend parses each line, because the results are compared against its
+ * directives: `tap "x", trusted: true` and `tap "x"` come out equal, and a bare
+ * name in arch.txt becomes `pacman "x"`.
  *
  * The `---`/`+++` guard is load-bearing: a unified diff header
  * (`--- a/packages/bundle`) also starts with a minus, and reading it as a
  * directive would poison the set on every single diff.
  *
+ * git runs in DOTFILES_DIR: from anywhere else it rejects the manifest as
+ * outside the repository, and the guard would silently be empty.
+ *
  * Returns empty on any git failure (not a repo, no HEAD, git absent), which
  * degrades to the old always-append behaviour rather than blocking the fix.
  */
-async function removedBundleLines(): Promise<Set<string>> {
-  const bundlePath = join(PACKAGES_DIR, "bundle")
-  const directive = /^[-+](brew|cask|tap|go|cargo) /
-  const normalize = (line: string): string => line.slice(1).replace(/,.*$/, "").trim()
-
+async function removedManifestLines(): Promise<Set<string>> {
+  const git = (...args: string[]) => probe(["git", ...args], { cwd: DOTFILES_DIR })
   const removed = new Set<string>()
+  const everPresent = new Set<string>()
 
-  // 1. Removals not yet committed.
-  for (const args of [
-    ["diff", "--", bundlePath],
-    ["diff", "--cached", "--", bundlePath],
-  ]) {
-    const res = await probe(["git", ...args])
-    if (!res.ok) continue
-    for (const line of res.stdout.split("\n")) {
-      if (line.startsWith("---") || !line.startsWith("-") || !directive.test(line)) continue
-      removed.add(normalize(line))
+  for (const manifest of backend.manifests) {
+    // Arch manifests hold bare names, so only the file says which are AUR's.
+    const isAur = basename(manifest).endsWith("aur.txt")
+    const collect = (diff: string, sign: "+" | "-", into: Set<string>): void => {
+      for (const line of diff.split("\n")) {
+        if (!line.startsWith(sign) || line.startsWith(sign.repeat(3))) continue
+        const directive = backend.parseManifestLine(line.slice(1))
+        if (directive) into.add(isAur ? directive.replace(/^pacman /, "aur ") : directive)
+      }
     }
+
+    // 1. Removals not yet committed.
+    for (const args of [["diff"], ["diff", "--cached"]]) {
+      const res = await git(...args, "--", manifest)
+      if (res.ok) collect(res.stdout, "-", removed)
+    }
+
+    // 2. Every directive the manifest has ever held; what is no longer declared
+    //    was removed on purpose. One `git log -p` rather than a query per
+    //    candidate: a drifted machine has many, and this history is short.
+    const history = await git("log", "-p", "--format=", "--", manifest)
+    if (history.ok) collect(history.stdout, "+", everPresent)
   }
 
-  // 2. Removals already committed. Every directive the manifest has ever held,
-  //    minus the ones it holds today, is a removal somebody made on purpose.
-  //    One `git log -p` rather than a query per candidate: the candidate list is
-  //    whatever is installed-but-undeclared, which on a drifted machine is not
-  //    small, and this file's whole history is a few hundred lines of diff.
-  const history = await probe(["git", "log", "-p", "--format=", "--", bundlePath])
-  if (history.ok) {
-    const everPresent = new Set<string>()
-    for (const line of history.stdout.split("\n")) {
-      if (line.startsWith("+++") || !line.startsWith("+") || !directive.test(line)) continue
-      everPresent.add(normalize(line))
-    }
-    const current = new Set(
-      (await Bun.file(bundlePath).text())
-        .split("\n")
-        .filter((l) => /^(brew|cask|tap|go|cargo) /.test(l))
-        .map((l) => l.replace(/,.*$/, "").trim()),
-    )
-    for (const line of everPresent) if (!current.has(line)) removed.add(line)
-  }
-
+  const declared = await backend.declared()
+  for (const line of everPresent) if (!declared.has(line)) removed.add(line)
   return removed
 }
 
@@ -181,7 +175,6 @@ const FIXES = {
   "missing-packages": {
     label: "install declared packages",
     run: async () => {
-      const { backend } = await import("../../lib/pkgbackend.ts")
       const { defaultRuntime } = await import("../packages.ts")
       const outcome = await backend.install(defaultRuntime)
       return outcome.detail ?? (outcome.ok ? "declared packages installed" : "install failed")
@@ -240,7 +233,8 @@ const FIXES = {
   "skills-pi": { label: "wire skills symlinks", run: skillsInstall },
 
   "untracked-packages": {
-    label: "append to packages/bundle",
+    // Where `backend.declare` writes; `manifests` also lists the distro's own files.
+    label: backend.id === "brew" ? "append to packages/bundle" : "append to packages/arch.txt or aur.txt",
     run: async () => {
       // Recompute rather than trusting a possibly-stale render.
       const { CHECKS } = await import("./checks.ts")
@@ -248,7 +242,8 @@ const FIXES = {
       if (!check) return "check not found"
       const result = await check.run()
       const lines = (result.extra ?? []).map((l) => l.text.trim()).filter(Boolean)
-      if (lines.length === 0) return "nothing untracked"
+      // A warning without entries means the package state could not be read.
+      if (lines.length === 0) return result.status === "warn" ? result.message : "nothing untracked"
 
       // The check cannot tell the two directions of drift apart: "installed ad
       // hoc, never declared" and "deliberately undeclared, not yet uninstalled"
@@ -261,17 +256,14 @@ const FIXES = {
       // or as a directive present in history but absent today (removal already
       // committed). Either way it must be left alone; `dotfiles reconcile` is
       // what finishes it.
-      const removed = await removedBundleLines()
+      const removed = await removedManifestLines()
       const deliberate = lines.filter((l) => removed.has(l))
       const genuine = lines.filter((l) => !removed.has(l))
 
       if (genuine.length === 0)
         return `${deliberate.length} entr${deliberate.length === 1 ? "y" : "ies"} removed from the manifest but still installed — run: dotfiles reconcile`
 
-      const bundlePath = join(PACKAGES_DIR, "bundle")
-      const existing = await Bun.file(bundlePath).text()
-      const suffix = existing.endsWith("\n") ? "" : "\n"
-      await Bun.write(bundlePath, `${existing}${suffix}${genuine.join("\n")}\n`)
+      await backend.declare(genuine)
       const appended = `appended ${genuine.length} entr${genuine.length === 1 ? "y" : "ies"} — review git diff`
       return deliberate.length === 0
         ? appended
