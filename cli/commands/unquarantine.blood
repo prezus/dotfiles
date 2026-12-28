@@ -1,0 +1,107 @@
+/// `dotfiles unquarantine`: builds ../unquarantine and has launchd run it. Opt-in; init and stow never do this.
+namespace dotfiles
+
+const UNQUARANTINE: str = "local.unquarantine"
+
+priv fn unquarantine_program(m: Machine) -> str { m.in_home(".local/bin/unquarantine") }
+priv fn unquarantine_plist(m: Machine) -> str { m.in_home("Library/LaunchAgents/$UNQUARANTINE.plist") }
+priv fn unquarantine_log(m: Machine) -> str { m.in_home("Library/Logs/unquarantine.log") }
+
+/// The hourly run catches a download launchd did not report. RunAtLoad makes macOS ask for access to
+/// Downloads during the install, not at some later download.
+priv fn unquarantine_agent(m: Machine) -> str {
+    let program = xml_text(unquarantine_program(m))
+    let downloads = xml_text(m.in_home("Downloads"))
+    let log = xml_text(unquarantine_log(m))
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>
+<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">
+<!-- Written by dotfiles unquarantine install. -->
+<plist version=\"1.0\">
+<dict>
+  <key>Label</key><string>$UNQUARANTINE</string>
+  <key>ProgramArguments</key><array><string>$program</string></array>
+  <key>WatchPaths</key><array><string>$downloads</string></array>
+  <key>StartInterval</key><integer>3600</integer>
+  <key>RunAtLoad</key><true/>
+  <key>StandardErrorPath</key><string>$log</string>
+</dict>
+</plist>
+"
+}
+
+priv fn xml_text(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+
+priv fn launchd_domain() -> str needs { Vars, std.sys.Fs, std.sys.Process } { "gui/${probe(["id", "-u"]).stdout.trim()}" }
+
+/// macOS ties the access to Downloads to the exact build, and no two builds are the same, so this
+/// builds only when the source is newer than the installed program.
+priv fn build_unquarantine(m: Machine) -> bool needs { Vars, Screen, std.sys.Fs } fails { std.sys.IoError } {
+    let program = unquarantine_program(m)
+    let source = m.in_repo("unquarantine")
+    // the script this replaced was installed as a link
+    if entry_at(program) is .Some(built) && built.kind is .File {
+        let newest = std.sys.Fs.stat("$source/main.blood")?.modified.ns
+        let manifest = std.sys.Fs.stat("$source/package.blood")?.modified.ns
+        if built.modified.ns > newest && built.modified.ns > manifest { return true }
+    }
+    let version = ""
+    for line in (read_file(m.in_repo("cli/package.blood"))? ?? "").lines() {
+        if line.trim().starts_with("toolchain:") { version = unquote(line.trim()[10..].trim()) }
+    }
+    let staged = "$program.new"
+    std.sys.Fs.make_dir_all(dir_name(program))?
+    let blood = m.in_home(".blood/toolchains/v$version/blood")
+    if Screen.run([blood, "build", "-o", staged.clone()], source, false) != 0 { return false }
+    if Screen.run(["codesign", "--force", "--sign", "-", "--identifier", UNQUARANTINE, staged.clone()], "", false) != 0 { return false }
+    std.sys.Fs.rename(staged, program)?
+    info("new build: click Allow if macOS asks whether unquarantine may access Downloads")
+    true
+}
+
+pub fn unquarantine(m: Machine, args: Vec<str>) -> u8 needs { Vars, Screen, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    if !m.is_darwin() {
+        error("unquarantine requires macOS")
+        return 1
+    }
+    let .Some(action) = one_action(args) else {
+        error("Usage: dotfiles unquarantine install | uninstall | status")
+        return 2
+    }
+    let domain = launchd_domain()
+    let service = "$domain/$UNQUARANTINE"
+    let plist = unquarantine_plist(m)
+    if action == "status" {
+        let job = probe(["launchctl", "print", service])
+        if !job.ok() {
+            info("not running")
+            return 1
+        }
+        for line in job.stdout.lines() {
+            let l = line.trim()
+            if l.starts_with("runs = ") || l.starts_with("last exit code = ") { info(l) }
+        }
+        let log = unquarantine_log(m)
+        if path_exists(log) { let _ = Screen.run(["tail", "-n", "10", log], "", false) }
+        return 0
+    }
+    // Fails when it was not loaded, which is fine.
+    let _ = probe(["launchctl", "bootout", service.clone()])
+    if action == "uninstall" {
+        for path in [plist, unquarantine_program(m)] {
+            if entry_at(path).is_some() { std.sys.Fs.remove(path)? }
+        }
+        success("unquarantine removed")
+        return 0
+    }
+    if !build_unquarantine(m)? {
+        error("could not build unquarantine")
+        return 1
+    }
+    write_file(plist, unquarantine_agent(m))?
+    if Screen.run(["launchctl", "bootstrap", domain, plist], "", false) != 0 {
+        error("launchd did not start unquarantine; is it switched off in Login Items & Extensions?")
+        return 1
+    }
+    success("unquarantine cleans .conf and .cfg files in ~/Downloads")
+    0
+}

@@ -92,9 +92,9 @@ pub fn menu_actions(name: str) -> Vec<MenuAction> {
         ]
     }
     [
-        MenuAction { name: "status", description: "Inspect config, read access, and quarantined files" },
-        MenuAction { name: "install", description: "Enable automatic quarantine removal" },
-        MenuAction { name: "uninstall", description: "Disable the agent; preserve config and logs" },
+        MenuAction { name: "status", description: "Is it running, and what did it clean" },
+        MenuAction { name: "install", description: "Clean .conf and .cfg downloads automatically" },
+        MenuAction { name: "uninstall", description: "Stop it and remove the program" },
     ]
 }
 

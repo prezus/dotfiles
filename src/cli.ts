@@ -122,13 +122,6 @@ const ALL_COMMANDS: Command[] = [
     run: async () => (await import("./commands/plannotator.ts")).plannotator(),
   },
   {
-    name: "unquarantine",
-    platforms: ["darwin"],
-    description: "install | uninstall | status for the opt-in quarantine cleaner",
-    help: "Opt-in macOS quarantine cleaner: install | uninstall | status (not part of init)",
-    run: async (args) => (await import("./commands/unquarantine.ts")).unquarantine(args),
-  },
-  {
     name: "resolver",
     platforms: ["darwin"],
     description: "install | uninstall | status for the homelab/tailnet DNS resolver files",

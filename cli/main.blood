@@ -89,7 +89,7 @@ priv fn run_command(m: Machine, look: Look, name: str, args: Vec<str>) -> u8
         "skills" => skills(m, args)?,
         "mcp" => mcp(m, args)?,
         "pi" => pi(m, args, look)?,
-        "unquarantine" => unquarantine(m, args),
+        "unquarantine" => unquarantine(m, args)?,
         "resolver" => resolver(m, args),
         "help" => {
             std.sys.Stdio.write_out(help_text(look, m.platform))?

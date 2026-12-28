@@ -1,0 +1,7 @@
+/// The `unquarantine` program. `dotfiles unquarantine install` builds it with the compiler ../cli/package.blood pins.
+Package {
+    name: "unquarantine"
+    version: "1.0.0"
+    entry: "unquarantine.main"
+    ffi: Ffi { symbols: ["removexattr"] }
+}

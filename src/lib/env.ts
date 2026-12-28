@@ -16,9 +16,6 @@ export const DOTFILES_DIR = process.env.DOTFILES_DIR
 
 export const PACKAGES_DIR = join(DOTFILES_DIR, "packages")
 
-/** Opt-in launchd installer; its standalone Bash worker has no Bun dependency. */
-export const UNQUARANTINE_INSTALLER = join(DOTFILES_DIR, "bin", "unquarantine-install")
-
 /** Opt-in: per-domain /etc/resolver files (config/resolver/) and Tailscale DNS off. */
 export const RESOLVER_INSTALLER = join(DOTFILES_DIR, "bin", "resolver-install")
 

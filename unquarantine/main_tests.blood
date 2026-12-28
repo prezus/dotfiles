@@ -1,0 +1,26 @@
+namespace unquarantine
+
+priv fn flagged(path: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/usr/bin/xattr")
+    cmd.args = ["-p", "com.apple.quarantine", path.clone()]
+    try { std.sys.Process.run_status(cmd)?.status is .Code(0) } catch { _ => false }
+}
+
+test "only matching files directly in the folder are cleaned, and links are not followed" {
+    provide { std.sys.Host, Xattr } {
+        let d = std.r#test.TempDir.with_prefix("unq")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        let at = d.path()
+        let script = "cd '$at' && mkdir in out && touch in/a.conf in/B.CFG in/clean.conf in/c.txt in/d.conf.crdownload out/t.conf && xattr -w com.apple.quarantine '0081;0;Chrome;' in/a.conf in/B.CFG in/c.txt in/d.conf.crdownload out/t.conf && ln -s ../out/t.conf in/link.conf"
+        let cmd = std.sys.command("/bin/sh")
+        cmd.args = ["-c", script]
+        let _ = std.sys.Process.run(cmd)?
+        assert sweep("$at/in")
+        assert !flagged("$at/in/a.conf")
+        assert !flagged("$at/in/B.CFG")
+        assert flagged("$at/in/c.txt")
+        assert flagged("$at/in/d.conf.crdownload")
+        assert flagged("$at/out/t.conf")
+        assert !sweep("$at/missing")
+    }
+}

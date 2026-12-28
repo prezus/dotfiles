@@ -100,7 +100,7 @@ dotfiles/
 | OpenCode default model, subagents (`general`, `explore`, `reviewer`) and when to use them | `home/.config/opencode/opencode.json` (models, permissions) + `delegation.md` beside it (the rules, loaded via `instructions`). Don't add a global `~/.config/opencode/AGENTS.md`: OpenCode then stops reading `~/.claude/CLAUDE.md` |
 | Remote MCP servers for every agent | `home/.pi/agent/mcp.json` is the manifest (Pi reads it via stow); `dotfiles mcp install` mirrors its bare-URL entries into Claude Code (user scope) and Codex, whose configs are untracked. Entries with `headers`/`oauth`/`env`/`command` are refused, since the repo is public; sign-in stays per client. `executor` (`executor.decepticon.io`) is the one gateway: hosted tools are added there, not per client |
 | Claude Code settings (model, theme, enabled plugins, hooks) | `home/.claude/settings.json` — stowed per-file into a real `~/.claude`. `~/.claude.json` (OAuth account, per-project state) and `plugins/` are Claude Code's, never tracked |
-| Opt-in macOS quarantine cleanup | `bin/unquarantine`, `config/unquarantine.conf`, `LaunchAgents/local.unquarantine.plist`; `dotfiles unquarantine {install,status,uninstall}` |
+| Opt-in macOS quarantine cleanup | `unquarantine/` (its own Blood program, so Login Items and the Downloads permission name it, not bash); installer `cli/commands/unquarantine.blood`; `dotfiles unquarantine {install,status,uninstall}`. Blood only, not in `src/`. Rebuilding loses the Downloads permission, so it builds only after a source change |
 | Homelab / tailnet DNS on the Mac (Twingate + Tailscale) | `config/resolver/` (one file per domain → `/etc/resolver/`), `bin/resolver-install`; `dotfiles resolver {install,status,uninstall}`. Twingate keeps the default resolver (work), so Tailscale DNS is off; homelab domains go to CoreDNS, the tailnet to MagicDNS |
 | Wire a new machine | `dotfiles init` |
 
@@ -218,7 +218,7 @@ dotfiles ssh             Write the 1Password-agent + legacy-compat block into ~/
 dotfiles bun             Install JS globals from packages/bun-global.txt
 dotfiles plannotator     Install the Plannotator CLI to ~/.local/bin
 dotfiles unquarantine    Opt-in macOS quarantine cleaner: action menu, or install | status | uninstall
-                         Not enabled by init/stow; bin/ owns the script, CLI owns its installed link.
+                         Not enabled by init/stow. Builds unquarantine/ and runs it from launchd.
 dotfiles resolver        Opt-in macOS: /etc/resolver files from config/resolver/ + Tailscale DNS off
                          (install | status | uninstall; needs sudo). Not part of init.
 dotfiles rust            rustup toolchains/targets from packages/rust.txt (+ ESP)

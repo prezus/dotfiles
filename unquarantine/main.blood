@@ -1,0 +1,67 @@
+/// Removes macOS's "downloaded from the internet" flag from config files in ~/Downloads, so apps open
+/// them without a warning. launchd runs this when the folder changes.
+///
+/// A program of its own, not a script: Login Items shows its name, and access to Downloads is granted to
+/// it alone instead of to every bash script.
+namespace unquarantine
+
+const NOFOLLOW: i32 = 1
+/// The file has no such attribute.
+const ENOATTR: i32 = 93
+/// The file went away after the folder was listed.
+const ENOENT: i32 = 2
+
+pub shareable extern service Xattr {
+    fn remove(path: std.ffi.CStr, name: std.ffi.CStr, options: i32) -> i32 fails { std.os.Errno } = "removexattr";
+}
+
+/// Only plain text formats. The flag is what makes macOS check a downloaded program before it runs.
+priv fn wanted(name: str) -> bool {
+    let lower = std.text.lower(name)
+    lower.ends_with(".conf") || lower.ends_with(".cfg")
+}
+
+/// Succeeds or answers why not. Never follows a link.
+priv fn clear_flag(path: str) needs { Xattr } fails { std.os.Errno, std.Malformed } {
+    provide { std.mem.Arena } {
+        let _ = Xattr.remove(std.ffi.CStr.from_str(path)?, c"com.apple.quarantine", NOFOLLOW)?
+    }
+}
+
+/// Clears the flag from the matching files directly in `dir`, and returns whether everything worked.
+pub fn sweep(dir: str) -> bool needs { Xattr, std.sys.Fs, std.sys.Stdio } {
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        e => {
+            std.sys.Stdio.eprintln("cannot read $dir: $e")
+            return false
+        },
+    }
+    let ok = true
+    for entry in entries {
+        if !(entry.kind is .File) || !wanted(entry.name) { continue }
+        try {
+            clear_flag(std.path.join(dir, entry.name))?
+            std.sys.Stdio.eprintln("cleaned ${entry.name}")
+        } catch {
+            std.os.Errno { code } => {
+                if code != ENOATTR && code != ENOENT {
+                    std.sys.Stdio.eprintln("cannot clean ${entry.name}: errno $code")
+                    ok = false
+                }
+            },
+            // a file name cannot hold a NUL byte
+            std.Malformed { .. } => { ok = false },
+        }
+    }
+    ok
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, Xattr } {
+        let .Some(home) = std.sys.Env.var("HOME") else {
+            std.sys.Stdio.eprintln("HOME is not set")
+            return 1
+        }
+        if sweep(std.path.join(home, "Downloads")) { 0 } else { 1 }
+    }
+}

@@ -31,8 +31,6 @@ import { TerminalSession, type TerminalFrame, type TerminalRun } from "./termina
 import { clearRenderer, setRenderer } from "./renderer.ts"
 import { BOLD, theme } from "./theme.ts"
 import { Picker } from "./update-picker.tsx"
-import { UnquarantinePicker } from "./unquarantine-picker.tsx"
-import { unquarantine } from "../commands/unquarantine.ts"
 import { ResolverPicker } from "./resolver-picker.tsx"
 import { resolver } from "../commands/resolver.ts"
 import { ReconcilePicker, type ReconcileRow } from "./reconcile-picker.tsx"
@@ -45,7 +43,7 @@ export type HomeCommand = {
   run: () => Promise<number>
 }
 
-type View = "home" | "doctor" | "update" | "unquarantine" | "resolver" | "reconcile" | "output"
+type View = "home" | "doctor" | "update" | "resolver" | "reconcile" | "output"
 
 type Summary = {
   checks: CompletedCheck[] | null
@@ -291,7 +289,7 @@ function Home({
     async (name: string) => {
       if (busy) return
       // These are themselves full-screen; render them on this renderer.
-      if (name === "doctor" || name === "update" || name === "unquarantine" || name === "resolver") {
+      if (name === "doctor" || name === "update" || name === "resolver") {
         setView(name)
         return
       }
@@ -455,19 +453,6 @@ function Home({
           void runInPane("update", () => update([`--only=${[...picked].join(",")}`]))
         }}
       />
-    )
-  }
-
-  if (view === "unquarantine") {
-    return (
-      <UnquarantinePicker onDone={(action) => {
-        setView("home")
-        if (action === null) {
-          setStatus("unquarantine cancelled")
-          return
-        }
-        void runInPane(`unquarantine ${action}`, () => unquarantine([action]), "unquarantine")
-      }} />
     )
   }
 
