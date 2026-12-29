@@ -1,4 +1,3 @@
-tap "ampcode/tap"
 tap "anomalyco/tap", "https://github.com/anomalyco/homebrew-tap.git", trusted: true
 tap "derailed/k9s"
 tap "encoredev/tap"
@@ -179,7 +178,6 @@ brew "prettier"
 brew "sql-formatter"
 brew "typescript-language-server"
 brew "yt-dlp"
-brew "ampcode/tap/ampcode", trusted: true
 
 cask "1password-cli@beta"
 cask "nikitabobko/tap/aerospace"
