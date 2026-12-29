@@ -64,7 +64,7 @@ local function git(dir, ...)
 	end
 end
 
--- The common dir is the main checkout's .git even inside a worktree, so a
+-- The common dir is the main checkout's .git (or <repo>/.bare) even inside a worktree, so a
 -- worktree's tab carries the repo's name, not the worktree directory's.
 local function repo_and_branch(dir)
 	local out = git(dir, "rev-parse", "--path-format=absolute", "--git-common-dir", "--abbrev-ref", "HEAD")
@@ -78,7 +78,7 @@ local function repo_and_branch(dir)
 	if branch == "HEAD" then
 		branch = git(dir, "rev-parse", "--short", "HEAD") or branch
 	end
-	local repo = common:gsub("/%.git/?$", ""):match("([^/]+)/?$")
+	local repo = common:gsub("/%.git/?$", ""):gsub("/%.bare/?$", ""):match("([^/]+)/?$")
 	if not repo then
 		return nil
 	end
