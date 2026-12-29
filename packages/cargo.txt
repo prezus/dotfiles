@@ -5,8 +5,10 @@
 # which meant only `brew bundle` installed them and Linux silently got none.
 # espup lives here, so `dotfiles rust` can find it for the ESP toolchain.
 
+cargo-deny
 cargo-expand
 cargo-update
+cargo-xwin
 cargo-zigbuild
 create-gpui-app
 dioxus-cli

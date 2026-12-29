@@ -10,3 +10,4 @@ golang.org/x/tools/gopls
 github.com/sqlc-dev/sqlc/cmd/sqlc
 honnef.co/go/tools/cmd/staticcheck
 github.com/a-h/templ/cmd/templ
+golang.org/x/vuln/cmd/govulncheck

@@ -15,14 +15,10 @@ tap "plannotator/tap", trusted: true
 tap "probe-rs/probe-rs"
 tap "pulumi/tap"
 tap "redpanda-data/tap"
-tap "rishikanthc/scriberr", trusted: true
 tap "siderolabs/tap", trusted: { formulae: ["omnictl"] }
-tap "steipete/tap", trusted: true
 tap "supabase/tap"
 tap "terraform-linters/tap", trusted: true
 tap "tnk-studio/tools", trusted: true
-tap "vladimirvivien/oss-tools", trusted: true
-tap "zackriya-solutions/meetily", trusted: true
 
 brew "openssl@3"
 brew "libyaml"
@@ -182,7 +178,6 @@ brew "bash-language-server"
 brew "prettier"
 brew "sql-formatter"
 brew "typescript-language-server"
-brew "cloudflare-wrangler"
 brew "yt-dlp"
 brew "ampcode/tap/ampcode", trusted: true
 
@@ -211,6 +206,7 @@ cask "font-monaspace-frozen"
 cask "goreleaser/tap/goreleaser"
 cask "headlamp"
 cask "anomalyco/tap/hex"
+cask "anomalyco/tap/switchblade"
 cask "iina"
 cask "linear"
 cask "mockoon"

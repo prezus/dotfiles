@@ -63,6 +63,8 @@ home*/.plannotator/install-flags.json
 home*/.local/bin/fx
 # Built by `dotfiles unquarantine install`; lands here when stow has folded ~/.local/bin.
 home*/.local/bin/unquarantine
+# Built from ~/Projects/bloodpact.
+home*/.local/bin/bloodpact
 
 # ─── Editors / IDEs ─────────────────────────────────────────────────
 .idea/
