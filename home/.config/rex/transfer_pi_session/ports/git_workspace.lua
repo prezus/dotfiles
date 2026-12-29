@@ -106,6 +106,13 @@ else
   if [ -n "$COMMON" ] && git --git-dir="$COMMON" rev-parse --git-dir >/dev/null 2>&1; then
     echo "has_common=1"
     if [ -n "$BRANCH" ]; then echo "branch_tip=$(tip_of --git-dir="$COMMON")"; fi
+  else
+    # A .bare layout this host doesn't have yet: its folder must be free to create.
+    case "$COMMON" in */.bare)
+      repo_dir=${COMMON%/.bare}
+      if [ -d "$repo_dir/.git" ]; then echo "layout_blocked=clone"
+      elif [ -e "$repo_dir" ] && [ -n "$(ls -A "$repo_dir")" ]; then echo "layout_blocked=files"; fi ;;
+    esac
   fi
 fi
 ]]
@@ -125,6 +132,15 @@ fi
 		elseif info.entries ~= "0" then
 			table.insert(problems, where .. " exists and is not a git repository")
 		end
+	end
+	if info.layout_blocked then
+		local repo_dir = plan.target_common_dir:gsub("/%.bare$", "")
+		table.insert(
+			problems,
+			plan.target.label .. ":" .. repo_dir .. (info.layout_blocked == "clone"
+				and " is an ordinary clone, and this one uses the .bare layout; run `git wt convert " .. repo_dir .. "` there first"
+				or " has files in it but no .bare repository; move them away first")
+		)
 	end
 	if info.is_repo == "1" and info.dirty ~= "0" then
 		table.insert(problems, where .. " has uncommitted changes; commit or stash them there first")
@@ -213,11 +229,14 @@ end
 
 -- sh: sets target_repo to the target's repository: the root when it is (or can
 -- become) a repository, or the shared repository a new worktree will hang off.
+-- A .bare one counts before it exists: `ship` creates it.
 local TARGET_REPOSITORY = [[
-if [ ! -e "$ROOT" ] && [ -n "$COMMON" ] && git --git-dir="$COMMON" rev-parse --git-dir >/dev/null 2>&1; then
-  target_repo="$COMMON"
-else
-  target_repo="$ROOT"
+target_repo="$ROOT"
+if [ ! -e "$ROOT" ]; then
+  case "$COMMON" in
+    */.bare) target_repo="$COMMON" ;;
+    ?*) if git --git-dir="$COMMON" rev-parse --git-dir >/dev/null 2>&1; then target_repo="$COMMON"; fi ;;
+  esac
 fi
 ]]
 
@@ -252,6 +271,21 @@ if [ "$target_repo" = "$ROOT" ] && [ ! -e "$ROOT/.git" ]; then
   git init -q "$ROOT"
   if [ -n "$ORIGIN" ]; then git -C "$ROOT" remote add origin "$ORIGIN"; fi
 fi
+case "$target_repo" in */.bare)
+  # The layout `git wt clone` makes. The .git file goes last, so a rerun finishes a half-made one.
+  repo_dir=${target_repo%/.bare}
+  if [ ! -e "$repo_dir/.git" ]; then
+    mkdir -p "$repo_dir"
+    git init -q --bare "$target_repo"
+    git --git-dir="$target_repo" config core.logAllRefUpdates true
+    git --git-dir="$target_repo" config worktree.useRelativePaths true
+    if [ -n "$ORIGIN" ]; then
+      git --git-dir="$target_repo" config remote.origin.url "$ORIGIN"
+      git --git-dir="$target_repo" config remote.origin.fetch '+refs/heads/*:refs/remotes/origin/*'
+    fi
+    printf 'gitdir: ./.bare\n' > "$repo_dir/.git"
+  fi ;;
+esac
 echo "target_repo=$target_repo"
 ]]
 		),

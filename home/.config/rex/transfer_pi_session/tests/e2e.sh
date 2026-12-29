@@ -1,7 +1,9 @@
 #!/bin/sh
 # End-to-end test of transfer_pi_session against a real Rex host.
 #
-#   tests/e2e.sh <rex host label>        e.g. tests/e2e.sh scourge
+#   tests/e2e.sh <rex host label> [bare]        e.g. tests/e2e.sh scourge
+#
+# With "bare", the repository uses the .bare layout, which the target doesn't have yet.
 #
 # Run it from a Rex terminal on the source machine. It makes a throwaway git
 # repository with staged, unstaged, deleted, untracked and ignored files, starts
@@ -10,7 +12,8 @@
 # including the Rex session on the target if the test created it.
 set -eu
 
-host="${1:?usage: e2e.sh <rex host label>}"
+host="${1:?usage: e2e.sh <rex host label> [bare]}"
+layout="${2:-clone}"
 here=$(cd "$(dirname "$0")" && pwd)
 worker="$here/../run.lua"
 work="$HOME/pi-transfer-e2e"
@@ -46,6 +49,11 @@ printf 'x\n' > pkg/p.txt
 printf 'ignored.log\n' > .gitignore
 git add -A
 git -c commit.gpgsign=false -c user.name=e2e -c user.email=e2e@localhost commit -qm init
+if [ "$layout" = bare ]; then
+  git wt convert "$repo"
+  repo="$repo/main"
+  cd "$repo"
+fi
 printf 'two\n' >> a.txt
 rm deleted.txt
 printf 'new\n' > pkg/untracked.txt
@@ -71,18 +79,21 @@ fail() { echo "FAIL: $1" >&2; exit 1; }
 # git prints a staged add as "A " and an untracked file as "??"; the transfer
 # doesn't keep staging, so compare paths only.
 expected=$(git status --short | sed 's/^...//' | sort)
-actual=$(remote <<'EOF'
-cd "$HOME/pi-transfer-e2e/app"
+actual=$({ echo "rel='${repo#"$HOME"/}'"; cat <<'EOF'; } | remote
+cd "$HOME/$rel"
 git status --short | sed 's/^...//' | sort
 echo "head=$(git rev-parse HEAD) branch=$(git symbolic-ref --short HEAD)"
 echo "a=$(tr '\n' ',' < a.txt) ignored=$([ -e ignored.log ] && echo yes || echo no)"
 echo "refs=$(git for-each-ref refs/pi-transfer | wc -l | tr -d ' ')"
+common=$(git rev-parse --path-format=absolute --git-common-dir)
+echo "common=${common#"$HOME"/} worktrees=$(git worktree list | grep -vc '(bare)')"
 EOF
 )
 want="$expected
 head=$(git rev-parse HEAD) branch=main
 a=one,two, ignored=no
-refs=0"
+refs=0
+common=$(git rev-parse --path-format=absolute --git-common-dir | sed "s|^$HOME/||") worktrees=1"
 [ "$actual" = "$want" ] || fail "target working tree differs:
 --- want
 $want

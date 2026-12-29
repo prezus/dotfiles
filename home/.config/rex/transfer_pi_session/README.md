@@ -44,6 +44,8 @@ Running a failed transfer again resumes it; finished steps are skipped.
 - The pi extension `home/.pi/agent/extensions/rex-transfer.ts` is loaded on both sides.
 - git repositories: the target directory is absent, or a clean checkout whose
   branch has nothing the source lacks. Other directories: absent or empty.
+- `.bare` repositories (`git wt`): the layout is created on the target when the
+  repository isn't there. An ordinary clone in its place is refused; convert it first.
 
 ## What moves
 
@@ -77,7 +79,7 @@ transfer_pi_session/
 │   └── plain_workspace.lua  # rsync, for directories outside git
 └── tests/
     ├── run.lua    # unit tests with fake ports: `rex do tests/run.lua`
-    └── e2e.sh     # real transfer of a throwaway repo: `tests/e2e.sh <host>`
+    └── e2e.sh     # real transfer of a throwaway repo: `tests/e2e.sh <host> [bare]`
 ```
 
 ## Rules to keep
