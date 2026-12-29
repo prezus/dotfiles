@@ -1,4 +1,4 @@
-// /worktrees: list, create, review, open and remove worktrees of a repository.
+// /worktrees: list, create, review, open and remove worktrees of a `.bare` repository.
 // Adapted from dmmulroy/.dotfiles (pi-worktrees). The git work is `git wt`
 // (home/.local/bin/git-wt), so Pi, the shell and the worktrees skill share one implementation.
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
