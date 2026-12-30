@@ -71,7 +71,9 @@ export function envSecrets(text: string): string[] {
 	return out;
 }
 
-function opSecrets(): { values: string[]; refs: number; failed: number } {
+type OpSecrets = { values: string[]; refs: number; failed: number };
+
+function opSecrets(): OpSecrets {
 	if (!existsSync(OP_REFS)) return { values: [], refs: 0, failed: 0 };
 	const refs = readFileSync(OP_REFS, "utf8")
 		.split("\n")
@@ -132,6 +134,7 @@ function status(): void {
 		console.log("Nothing learned yet. Run: bun ~/.config/secret-guard/learn.ts");
 		return;
 	}
+	// SAFETY: only learn() above writes this file, whole and from this type.
 	const data = JSON.parse(readFileSync(VALUES_FILE, "utf8")) as ValuesFile;
 	const mode = (statSync(VALUES_FILE).mode & 0o777).toString(8);
 	console.log(`${data.hashes.length} value token(s), learned ${data.learnedAt}, file mode ${mode}`);

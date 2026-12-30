@@ -81,10 +81,10 @@ const ProfileEntryJson = Schema.Struct({
 })
 
 /** Parser for the file `dotfiles keys record` writes. */
-export const ProfileJson = Schema.parseJson(
+export const ProfileJson = Schema.fromJsonString(
   Schema.Struct({
     machine: Schema.String,
-    platform: Schema.Literal("darwin", "linux"),
+    platform: Schema.Literals(["darwin", "linux"]),
     capturedAt: Schema.String,
     entries: Schema.Array(ProfileEntryJson),
   }),

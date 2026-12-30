@@ -186,13 +186,15 @@ export type MenuIntent =
   | { kind: "quit" }
   | { kind: "run"; command: string }
 
+export type MenuStep = { state: MenuState; intent: MenuIntent }
+
 export const initialMenuState = (): MenuState => ({ cursor: 0 })
 
 export function reduceMenuKey(
   state: MenuState,
   key: KeyEvent,
   commands: readonly string[],
-): { state: MenuState; intent: MenuIntent } {
+): MenuStep {
   const last = Math.max(0, commands.length - 1)
   const cursor = clamp(state.cursor, last)
 

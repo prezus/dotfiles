@@ -7,7 +7,7 @@ import { markersFor } from "./managed-block.ts"
 const ghostty = markersFor("ghostty")
 
 // HOME is captured at import; run the actual writers in isolated processes.
-for (const { path, config, command } of [
+test.each([
   {
     path: ".ssh/config",
     config: "# >>> dotfiles managed ssh >>>\nHost *\nHost keep\n    User me\n",
@@ -18,21 +18,19 @@ for (const { path, config, command } of [
     config: `${ghostty.begin}\nfont-size = 14\n${ghostty.begin}\nold\n${ghostty.end}\n${ghostty.end}\n`,
     command: 'import { omarchyIncludes } from "./omarchy.ts"; process.exit(await omarchyIncludes(true))',
   },
-]) {
-  test(`malformed markers leave ${path} untouched`, async () => {
-    const home = await mkdtemp(join(tmpdir(), "dotfiles-markers-"))
-    try {
-      const file = join(home, path)
-      await Bun.write(file, config)
-      const child = Bun.spawnSync([process.execPath, "-e", command], {
-        cwd: join(import.meta.dir, "../commands"),
-        env: { HOME: home },
-      })
-      expect(child.exitCode).toBe(1)
-      expect(child.stderr.toString()).toContain(file)
-      expect(await Bun.file(file).text()).toBe(config)
-    } finally {
-      await rm(home, { recursive: true, force: true })
-    }
-  })
-}
+])("malformed markers leave $path untouched", async ({ path, config, command }) => {
+  const home = await mkdtemp(join(tmpdir(), "dotfiles-markers-"))
+  try {
+    const file = join(home, path)
+    await Bun.write(file, config)
+    const child = Bun.spawnSync([process.execPath, "-e", command], {
+      cwd: join(import.meta.dir, "../commands"),
+      env: { HOME: home },
+    })
+    expect(child.exitCode).toBe(1)
+    expect(child.stderr.toString()).toContain(file)
+    expect(await Bun.file(file).text()).toBe(config)
+  } finally {
+    await rm(home, { recursive: true, force: true })
+  }
+})

@@ -13,10 +13,13 @@ test("OpenCode /zed launches the project as one argument and reports launch fail
     const project = join(dir, "project with spaces; $literal");
     await writeFile(join(dir, command), '#!/bin/sh\nprintf "%s\\n" "$@" > "$ZED_ARGS"\nexit "$ZED_EXIT"\n', { mode: 0o755 });
     const plugin = new URL("../../home/.config/opencode/plugins/zed/tui.ts", import.meta.url).href;
-    // OpenCode resolves @opencode/plugin/tui at runtime; outside it, define is the identity.
+    // OpenCode supplies @opencode/plugin/tui and effect at runtime; outside it, define is the
+    // identity, and Effect is this repo's copy, not whatever lies in OpenCode's config folder.
     const script = `
+      const effect = await import(${JSON.stringify(import.meta.resolve("effect"))});
       Bun.plugin({ setup(build) {
         build.module("@opencode/plugin/tui", () => ({ loader: "object", exports: { Plugin: { define: (p) => p } } }));
+        build.module("effect", () => ({ loader: "object", exports: { ...effect } }));
       } });
       const { default: plugin } = await import(${JSON.stringify(plugin)});
       let command;

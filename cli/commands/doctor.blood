@@ -330,6 +330,7 @@ priv fn find_pi(m: Machine) -> Finding needs { Vars, std.sys.Fs, std.sys.Process
         let drifted: u64 = 0
         for list in [s.npm.clone(), s.git.clone()] { for p in list { if pi_mismatch(m, p).is_some() { drifted += 1 } } }
         if drifted > 0 { return warn("Pi — $drifted plugin(s) missing or off-pin (dotfiles pi install)") }
+        if extension_drift(m) is .Some(why) { return warn("Pi — $why (dotfiles pi install)") }
         ok("Pi — ${version_or_installed("pi")} · ${s.npm.len() + s.git.len()} plugin(s) ($path)")
     } catch { BadPiSettings { why } => warn("Pi — $why") }
 }

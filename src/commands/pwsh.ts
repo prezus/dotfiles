@@ -8,6 +8,7 @@
 // no step needs sudo. `-NonInteractive` turns any prompt (untrusted repository,
 // licence acceptance) into an error. Without it, the child waits on a prompt that
 // nobody sees in the output pane.
+import { Result, Schema } from "effect"
 import { join } from "node:path"
 import { PACKAGES_DIR } from "../lib/env.ts"
 import { probe } from "../lib/exec.ts"
@@ -56,7 +57,13 @@ export const pruneCommand = (): string[] =>
       'Write-Host "removed $($_.Name) $($_.Version)" } }',
   )
 
-export type PwshModule = { name: string; versions: string[]; requires: string[] }
+const PwshModule = Schema.Struct({
+  name: Schema.String,
+  versions: Schema.Array(Schema.String),
+  requires: Schema.Array(Schema.String),
+})
+export type PwshModule = typeof PwshModule.Type
+const decodeModules = Schema.decodeResult(Schema.fromJsonString(Schema.Array(PwshModule)))
 
 /**
  * User-scope modules, each with every installed version and the modules its
@@ -66,7 +73,7 @@ export type PwshModule = { name: string; versions: string[]; requires: string[] 
  * Get-InstalledPSResource, whose Dependencies field is empty for installed
  * modules.
  */
-export async function installedPwshModules(): Promise<PwshModule[] | null> {
+export async function installedPwshModules(): Promise<readonly PwshModule[] | null> {
   const res = await probe(
     pwsh(
       "$r = @(Get-InstalledPSResource -Scope CurrentUser); $req = @{}; " +
@@ -79,12 +86,10 @@ export async function installedPwshModules(): Promise<PwshModule[] | null> {
     ),
   )
   if (!res.ok) return null
-  try {
-    return JSON.parse(res.stdout) as PwshModule[]
-  } catch {
-    return null
-  }
+  return Result.getOrNull(decodeModules(res.stdout))
 }
+
+export type PwshDrift = { missing: string[]; untracked: string[] }
 
 /**
  * Declared modules not installed, and installed modules nobody declared.
@@ -94,7 +99,7 @@ export async function installedPwshModules(): Promise<PwshModule[] | null> {
 export function pwshDrift(
   declared: readonly string[],
   installed: readonly PwshModule[],
-): { missing: string[]; untracked: string[] } {
+): PwshDrift {
   const lower = (s: string) => s.toLowerCase()
   const have = new Set(installed.map((m) => lower(m.name)))
   const wanted = new Set(declared.map(lower))

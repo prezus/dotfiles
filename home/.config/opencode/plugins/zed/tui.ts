@@ -1,5 +1,40 @@
-import { execFile } from "node:child_process";
 import { Plugin } from "@opencode/plugin/tui";
+import { Effect, Schema } from "effect"; // OpenCode's own copy, at runtime
+import { execFile } from "node:child_process";
+
+const OPEN_TIMEOUT_MS = 10_000;
+
+class UnsupportedPlatform extends Schema.TaggedError<UnsupportedPlatform>()("UnsupportedPlatform", {
+  platform: Schema.String,
+}) {
+  override get message(): string {
+    return `/zed does not support ${this.platform}`;
+  }
+}
+
+class ZedLaunchFailed extends Schema.TaggedError<ZedLaunchFailed>()("ZedLaunchFailed", { reason: Schema.String }) {
+  override get message(): string {
+    return `Could not open Zed: ${this.reason}`;
+  }
+}
+
+const launch = (command: string, args: ReadonlyArray<string>): Effect.Effect<void, ZedLaunchFailed> =>
+  Effect.callback((resume, signal) => {
+    execFile(command, args, { timeout: OPEN_TIMEOUT_MS, signal }, (error) =>
+      resume(error ? Effect.fail(new ZedLaunchFailed({ reason: error.message })) : Effect.void),
+    );
+  });
+
+const openInZed = (directory: string): Effect.Effect<void, UnsupportedPlatform | ZedLaunchFailed> => {
+  switch (process.platform) {
+    case "darwin":
+      return launch("open", ["-a", "Zed", directory]);
+    case "linux":
+      return launch("zeditor", [directory]);
+    default:
+      return Effect.fail(new UnsupportedPlatform({ platform: process.platform }));
+  }
+};
 
 /** Open the current project in Zed without sending a prompt to the model. */
 export default Plugin.define({
@@ -18,17 +53,13 @@ export default Plugin.define({
           slash: { name: "zed" },
           run() {
             const directory = (context.location ?? context.data.location.default()).directory;
-            if (process.platform !== "darwin" && process.platform !== "linux") {
-              context.ui.toast.show({ variant: "error", message: `/zed does not support ${process.platform}` });
-              return;
-            }
-            const [command, args] = process.platform === "darwin" ? ["open", ["-a", "Zed", directory]] : ["zeditor", [directory]];
-            execFile(command, args, { timeout: 10_000 }, (error) => {
-              context.ui.toast.show({
-                variant: error ? "error" : "success",
-                message: error ? `Could not open Zed: ${error.message}` : `Opened ${context.ui.format.path(directory)} in Zed`,
-              });
-            });
+            openInZed(directory).pipe(
+              Effect.match({
+                onSuccess: () => context.ui.toast.show({ variant: "success", message: `Opened ${context.ui.format.path(directory)} in Zed` }),
+                onFailure: (error) => context.ui.toast.show({ variant: "error", message: error.message }),
+              }),
+              Effect.runFork,
+            );
           },
         },
       ],

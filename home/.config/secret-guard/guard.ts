@@ -47,7 +47,10 @@ const ASSIGNMENT =
 	/((?:[A-Za-z0-9_]*(?:SECRET|TOKEN|PASSWORD|PASSWD|API_?KEY|ACCESS_?KEY|PRIVATE_?KEY|CLIENT_?SECRET)[A-Za-z0-9_]*|"[A-Za-z]*(?:[Ss]ecret|[Tt]oken|[Pp]assword|[Aa]pi[Kk]ey|[Aa]ccess[Kk]ey)")\s*[:=]\s*["']?)([A-Za-z0-9_\-+/=]{16,})/gi;
 const looksSecret = (value: string): boolean => /[A-Za-z]/.test(value) && /\d/.test(value);
 
-export function redact(text: string): { text: string; count: number } {
+/** Text with its secrets masked, and how many there were. */
+export type Masked = { text: string; count: number };
+
+export function redact(text: string): Masked {
 	let count = 0;
 	let out = text;
 	for (const pattern of TOKEN_PATTERNS) {
@@ -621,14 +624,18 @@ export function commandLines(command: string, findings: Finding[] = []): Command
 	});
 }
 
-/** The risky lines with one line around each. A number stands for that many lines left out. */
-export function excerpt(lines: CommandLine[], whole = 8): (CommandLine | number)[] {
+/** How many lines an excerpt leaves out in this place. */
+export type SkippedLines = { skipped: number };
+
+/** The risky lines with one line around each. */
+export function excerpt(lines: CommandLine[], whole = 8): (CommandLine | SkippedLines)[] {
 	if (lines.length <= whole) return lines;
-	const out: (CommandLine | number)[] = [];
+	const out: (CommandLine | SkippedLines)[] = [];
 	lines.forEach((line, i) => {
+		const last = out.at(-1);
 		if ([i - 1, i, i + 1].some((j) => lines[j]?.risky)) out.push(line);
-		else if (typeof out.at(-1) === "number") out[out.length - 1] = (out.at(-1) as number) + 1;
-		else out.push(1);
+		else if (last && "skipped" in last) last.skipped++;
+		else out.push({ skipped: 1 });
 	});
 	return out;
 }
@@ -640,9 +647,11 @@ const OP_SECRET_TYPES = new Set(["CONCEALED", "OTP", "SSHKEY", "CREDIT_CARD_NUMB
 const OP_SECRET_LINE =
 	/^(\s*(?:password|credential|secret|token|private key|one-time password|otp|pin|api key|key|secret key|notesPlain)\s*:\s+)(?!\[use )(\S.*)$/gim;
 
+/* oxlint-disable anti-slop/no-runtime-typeof, anti-slop/no-unknown-parameters, anti-slop/no-unknown-returns, anti-slop/no-unsafe-dictionary-type -- it walks whatever JSON `op` printed, so no type can be named */
 function maskOpFields(value: unknown, tally: { count: number }): unknown {
 	if (Array.isArray(value)) return value.map((v) => maskOpFields(v, tally));
 	if (!value || typeof value !== "object") return value;
+	// SAFETY: a value from JSON.parse that is an object and not an array has string keys.
 	const obj = value as Record<string, unknown>;
 	const secret = OP_SECRET_TYPES.has(String(obj.type)) || obj.purpose === "PASSWORD";
 	return Object.fromEntries(
@@ -655,8 +664,9 @@ function maskOpFields(value: unknown, tally: { count: number }): unknown {
 		}),
 	);
 }
+/* oxlint-enable anti-slop/no-runtime-typeof, anti-slop/no-unknown-parameters, anti-slop/no-unknown-returns, anti-slop/no-unsafe-dictionary-type */
 
-export function redactOpOutput(text: string): { text: string; count: number } {
+export function redactOpOutput(text: string): Masked {
 	const tally = { count: 0 };
 	try {
 		const masked = maskOpFields(JSON.parse(text), tally);
@@ -671,8 +681,7 @@ export function redactOpOutput(text: string): { text: string; count: number } {
 	return { text: out, count: tally.count };
 }
 
-export const usesOp = (command: unknown): boolean =>
-	typeof command === "string" && /(?:^|[\s;|&(`])op\s/.test(command);
+export const usesOp = (command: string): boolean => /(?:^|[\s;|&(`])op\s/.test(command);
 
 export type MaskOptions = {
 	/** Values recorded by `learn.ts` and the agent's own secret env vars. */
@@ -682,7 +691,7 @@ export type MaskOptions = {
 };
 
 /** Every mask in one pass: 1Password fields, known token formats, then known values. */
-export function maskText(text: string, options: MaskOptions = {}): { text: string; count: number } {
+export function maskText(text: string, options: MaskOptions = {}): Masked {
 	let count = 0;
 	let out = text;
 	if (options.op) {
@@ -707,6 +716,7 @@ export function maskText(text: string, options: MaskOptions = {}): { text: strin
 // first audit's four "GitHub tokens" were exactly this). `encrypted` and
 // `providerMetadata` are OpenCode's names for the same blobs.
 const OPAQUE_KEYS = new Set(["signature", "thinkingSignature", "thoughtSignature", "thought_signature", "encrypted_content", "encryptedContent", "encrypted", "providerMetadata"]);
+/* oxlint-disable anti-slop/no-runtime-typeof, anti-slop/no-unknown-parameters, anti-slop/no-unknown-returns, anti-slop/no-unsafe-dictionary-type, anti-slop/no-object-parameters -- it walks whatever a tool returned or a provider is sent, so no type can be named */
 const isMedia = (obj: Record<string, unknown>): boolean =>
 	"media_type" in obj || "mimeType" in obj || "mime_type" in obj || obj.type === "base64";
 // Only JSON-shaped objects are rebuilt. A class instance or a Uint8Array (OpenCode's
@@ -716,8 +726,11 @@ const isPlain = (v: object): boolean => {
 	return proto === Object.prototype || proto === null;
 };
 
+/** A value with the secrets in its strings masked, and how many there were. */
+export type MaskedValue<T> = { value: T; count: number };
+
 /** maskText over every string in a JSON-like value. Returns the same object when nothing matched. */
-export function maskDeep<T>(value: T, options: MaskOptions = {}): { value: T; count: number } {
+export function maskDeep<T>(value: T, options: MaskOptions = {}): MaskedValue<T> {
 	let count = 0;
 	const walk = (v: unknown): unknown => {
 		if (typeof v === "string") {
@@ -727,6 +740,7 @@ export function maskDeep<T>(value: T, options: MaskOptions = {}): { value: T; co
 		}
 		if (Array.isArray(v)) return v.map(walk);
 		if (v && typeof v === "object" && isPlain(v)) {
+			// SAFETY: isPlain checked that it is an ordinary object, whose entries are read by string key.
 			const obj = v as Record<string, unknown>;
 			const media = isMedia(obj);
 			return Object.fromEntries(
@@ -736,8 +750,10 @@ export function maskDeep<T>(value: T, options: MaskOptions = {}): { value: T; co
 		return v;
 	};
 	const masked = walk(value);
+	// SAFETY: walk only replaces strings with strings and rebuilds plain objects and arrays key by key.
 	return { value: count > 0 ? (masked as T) : value, count };
 }
+/* oxlint-enable anti-slop/no-runtime-typeof, anti-slop/no-unknown-parameters, anti-slop/no-unknown-returns, anti-slop/no-unsafe-dictionary-type, anti-slop/no-object-parameters */
 
 /**
  * Masks a stream line by line, for output shown as it arrives. A secret split

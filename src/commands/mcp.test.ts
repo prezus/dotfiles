@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test"
-import { Either } from "effect"
+import { Result } from "effect"
 import { parseManifest } from "./mcp.ts"
 
 // The repo is public and the manifest is mirrored into other clients' configs.
@@ -18,9 +18,9 @@ describe("parseManifest", () => {
         },
       }),
     )
-    expect(Either.isRight(manifest)).toBe(true)
-    if (Either.isLeft(manifest)) return
-    expect(manifest.right.servers).toEqual([{ name: "executor", url: "https://executor.example/mcp" }])
-    expect(manifest.right.refused.map((r) => r.name).sort()).toEqual(["headers", "oauth", "off", "plain", "stdio"])
+    expect(Result.isSuccess(manifest)).toBe(true)
+    if (Result.isFailure(manifest)) return
+    expect(manifest.success.servers).toEqual([{ name: "executor", url: "https://executor.example/mcp" }])
+    expect(manifest.success.refused.map((r) => r.name).sort()).toEqual(["headers", "oauth", "off", "plain", "stdio"])
   })
 })

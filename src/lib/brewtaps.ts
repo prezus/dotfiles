@@ -9,6 +9,7 @@
 // with every credential path switched off, so a dead tap is named instead.
 import { probe } from "./exec.ts"
 import { readBundle } from "./brew.ts"
+import { Result, Schema } from "effect"
 import { classifyLsRemote, lsRemote, type RemoteState } from "./gitremote.ts"
 
 export type TapReport = {
@@ -23,7 +24,13 @@ export type TapReport = {
   bundleLines: string[]
 }
 
-type TapInfo = { name: string; remote: string | null; official: boolean }
+const TapInfo = Schema.Struct({
+  name: Schema.String,
+  remote: Schema.optional(Schema.NullOr(Schema.String)),
+  official: Schema.Boolean,
+})
+type TapInfo = typeof TapInfo.Type
+const decodeTaps = Schema.decodeResult(Schema.fromJsonString(Schema.Array(TapInfo)))
 
 /** Where `brew tap user/repo` clones from: an explicit URL, else GitHub's homebrew- convention. */
 export function tapRemote(name: string, options?: string): string {
@@ -43,12 +50,8 @@ export async function checkTaps(): Promise<TapReport[]> {
     probe(["brew", "tap-info", "--json", "--installed"]),
     readBundle(),
   ])
-  let installed: TapInfo[] = []
-  try {
-    if (info.ok) installed = (JSON.parse(info.stdout) as TapInfo[]).filter((t) => !t.official && t.remote)
-  } catch {
-    installed = []
-  }
+  const reported = info.ok ? Result.getOrElse(decodeTaps(info.stdout), (): readonly TapInfo[] => []) : []
+  const installed = reported.filter((t) => !t.official && t.remote)
   const byName = new Map(installed.map((t) => [t.name, t]))
   for (const e of bundle) {
     if (e.kind !== "tap" || byName.has(e.name) || e.name.startsWith("homebrew/")) continue

@@ -2,6 +2,7 @@
  * Asks for an approval in a floating Rex window (window.ts), for an agent running in a Rex pane.
  */
 
+import { Effect, Fiber, Schema } from "effect";
 import { spawn } from "node:child_process";
 import { accessSync, constants, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -34,24 +35,64 @@ for _, window in ipairs(rex.call("session.view", { session_id = rex.session_id }
 end`;
 const CLOSE = `rex.call("session.close_layer", { session_id = rex.session_id, layer_id = rex.args.layer })`;
 
-/** What the command prints, or undefined when it can't run or its output isn't JSON. */
-function rexDo(rex: string, code: string, args: object): Promise<unknown> {
-	return new Promise((done) => {
-		const child = spawn(rex, ["do", "--autostart=false", "--json", "-e", code, "--args", "-"], { stdio: ["pipe", "pipe", "ignore"] });
-		let out = "";
-		child.stdout.on("data", (data) => (out += data));
-		child.on("error", () => done(undefined));
-		child.on("close", () => {
-			try {
-				done(JSON.parse(out));
-			} catch {
-				done(undefined);
-			}
-		});
-		child.stdin.on("error", () => {});
-		child.stdin.end(JSON.stringify(args));
+/** What OPEN returns, once Rex has made the window. */
+const RexWindow = Schema.Struct({ layer: Schema.String, block: Schema.String });
+type RexWindow = typeof RexWindow.Type;
+const decodeWindow = Schema.decodeEffect(Schema.fromJsonString(RexWindow));
+const decodeAnswer = Schema.decodeUnknownEffect(Schema.Literals(["allow", "block"]));
+
+/** What OPEN and CLOSE read from `rex.args`. */
+const RexArgs = Schema.Union([
+	Schema.Struct({ block: Schema.String, command: Schema.Array(Schema.String), cwd: Schema.String, bounds: Schema.Array(Schema.Number) }),
+	Schema.Struct({ layer: Schema.String }),
+]);
+const encodeRexArgs = Schema.encodeEffect(Schema.fromJsonString(RexArgs));
+
+/** The request as window.ts reads it back. */
+const encodeRequest = Schema.encodeEffect(
+	Schema.fromJsonString(
+		Schema.Struct({
+			agent: Schema.String,
+			cwd: Schema.String,
+			reasons: Schema.Array(Schema.String),
+			lines: Schema.Array(Schema.Struct({ number: Schema.Number, text: Schema.String, risky: Schema.Boolean })),
+		}),
+	),
+);
+
+/** The window could not be opened, or closed without an answer. */
+class RexPromptFailed extends Schema.TaggedError<RexPromptFailed>()("RexPromptFailed", {
+	step: Schema.Literals(["prepare", "open", "answer"]),
+	cause: Schema.Defect(),
+}) {}
+
+const failedAt = (step: RexPromptFailed["step"]) => (cause: unknown) => new RexPromptFailed({ step, cause });
+
+/** Runs Lua in Rex and gives what it prints. Not stopped by interruption: a half-made window could never be closed. */
+const rexDo = (rex: string, code: string, args: typeof RexArgs.Type): Effect.Effect<string, RexPromptFailed> =>
+	encodeRexArgs(args).pipe(
+		Effect.mapError(failedAt("prepare")),
+		Effect.flatMap((input) =>
+			Effect.callback<string, RexPromptFailed>((resume) => {
+				const child = spawn(rex, ["do", "--autostart=false", "--json", "-e", code, "--args", "-"], { stdio: ["pipe", "pipe", "ignore"] });
+				let out = "";
+				child.stdout.on("data", (data) => (out += data));
+				child.on("error", (cause) => resume(Effect.fail(failedAt("open")(cause))));
+				child.on("close", () => resume(Effect.succeed(out)));
+				child.stdin.on("error", () => {});
+				child.stdin.end(input);
+			}),
+		),
+		Effect.uninterruptible,
+	);
+
+/** Waits until the window's program has ended, however it ended. */
+const windowClosed = (rex: string, window: RexWindow): Effect.Effect<void> =>
+	Effect.callback<void>((resume, signal) => {
+		const child = spawn(rex, ["wait", window.block], { signal, stdio: "ignore" });
+		child.on("error", () => resume(Effect.void));
+		child.on("close", () => resume(Effect.void));
 	});
-}
 
 function findBun(): string | undefined {
 	return (process.env.PATH ?? "")
@@ -76,34 +117,47 @@ function bounds({ lines, reasons }: Request): [number, number, number, number] {
 	return [(1 - width) / 2, (1 - height) / 2, width, height];
 }
 
-/** Resolves only with an answer. Without Rex, or when the window is closed unanswered, the terminal prompt stays the way to answer. */
-export async function askInRex(request: Request, signal: AbortSignal): Promise<Answer> {
-	const never = new Promise<Answer>(() => {});
-	const { REX_BLOCK: block, REX_BIN_DIR: bin } = process.env;
-	const bun = findBun();
-	if (!block || !bin || !bun) return never;
-	const rex = join(bin, "rex");
-	const dir = mkdtempSync(join(tmpdir(), "secret-guard-ask-"));
-	try {
-		writeFileSync(join(dir, "request.json"), JSON.stringify(request), { mode: 0o600 });
-		const command = [bun, fileURLToPath(new URL("./window.ts", import.meta.url)), dir];
-		const made = (await rexDo(rex, OPEN, { block, command, cwd: request.cwd, bounds: bounds(request) })) as { layer?: string; block?: string } | undefined;
-		if (!made?.layer || !made.block) return never;
-		await new Promise<void>((done) => {
-			if (signal.aborted) return done();
-			const child = spawn(rex, ["wait", made.block!], { signal, stdio: "ignore" });
-			child.on("error", () => done());
-			child.on("close", () => done());
-		});
-		if (signal.aborted) {
-			await rexDo(rex, CLOSE, { layer: made.layer });
-			return never;
-		}
-		const answer = readFileSync(join(dir, "answer"), "utf8");
-		return answer === "allow" || answer === "block" ? answer : never;
-	} catch {
-		return never;
-	} finally {
-		rmSync(dir, { recursive: true, force: true });
-	}
-}
+/** Opens the window, waits for it, and reads the answer it left. Interrupting closes the window. */
+const askInWindow = Effect.fn("askInWindow")(function* (request: Request, rex: string, bun: string, block: string) {
+	const dir = yield* Effect.acquireRelease(
+		Effect.try({ try: () => mkdtempSync(join(tmpdir(), "secret-guard-ask-")), catch: failedAt("prepare") }),
+		(path) => Effect.sync(() => rmSync(path, { recursive: true, force: true })),
+	);
+	const json = yield* encodeRequest(request).pipe(Effect.mapError(failedAt("prepare")));
+	yield* Effect.try({ try: () => writeFileSync(join(dir, "request.json"), json, { mode: 0o600 }), catch: failedAt("prepare") });
+	const command = [bun, fileURLToPath(new URL("./window.ts", import.meta.url)), dir];
+	yield* Effect.uninterruptibleMask((restore) =>
+		rexDo(rex, OPEN, { block, command, cwd: request.cwd, bounds: bounds(request) }).pipe(
+			Effect.flatMap((out) => decodeWindow(out).pipe(Effect.mapError(failedAt("open")))),
+			Effect.flatMap((window) =>
+				restore(windowClosed(rex, window)).pipe(Effect.onInterrupt(() => Effect.ignore(rexDo(rex, CLOSE, { layer: window.layer })))),
+			),
+		),
+	);
+	const answer = yield* Effect.try({ try: () => readFileSync(join(dir, "answer"), "utf8"), catch: failedAt("answer") });
+	return yield* decodeAnswer(answer).pipe(Effect.mapError(failedAt("answer")));
+}, Effect.scoped);
+
+/**
+ * Interrupting this returns at once and leaves `effect` to clean up on its own. The user
+ * has already answered elsewhere by then, and a slow Rex must not hold up the agent.
+ */
+const cleanUpInBackground = <A, E>(effect: Effect.Effect<A, E>): Effect.Effect<A, E> =>
+	Effect.uninterruptibleMask((restore) =>
+		Effect.forkDetach(effect).pipe(
+			Effect.flatMap((fiber) => restore(Fiber.join(fiber)).pipe(Effect.onInterrupt(() => Effect.forkDetach(Fiber.interrupt(fiber))))),
+		),
+	);
+
+/**
+ * Asks in a floating Rex window; meant to be raced against the terminal prompt. Completes only
+ * with an answer: without Rex, or when the window is closed unanswered, the terminal prompt
+ * stays the way to answer. Interrupt it to close the window.
+ */
+export const askInRex = (request: Request): Effect.Effect<Answer> =>
+	Effect.suspend(() => {
+		const { REX_BLOCK: block, REX_BIN_DIR: bin } = process.env;
+		const bun = findBun();
+		if (!block || !bin || !bun) return Effect.never;
+		return cleanUpInBackground(askInWindow(request, join(bin, "rex"), bun, block)).pipe(Effect.catchTag("RexPromptFailed", () => Effect.never));
+	});

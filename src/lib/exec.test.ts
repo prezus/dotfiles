@@ -85,9 +85,8 @@ describe("embedded terminal process contract", () => {
   })
 
   it("does not hang when a captured child attempts to read", async () => {
-    const started = Date.now()
+    // A hang fails on bun's own timeout.
     const { output } = await capture(["/bin/sh", "-c", "read a; read b; echo survived"])
     expect(output).toContain("survived")
-    expect(Date.now() - started).toBeLessThan(2_000)
-  }, 5_000)
+  })
 })

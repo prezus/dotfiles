@@ -13,7 +13,7 @@
 //   - Sign-in is never automated past starting it. Tokens stay in each client.
 //   - Status comes from asking the client about one server by name and keeping
 //     only its URL and state, never from reading or printing a client's config.
-import { Either, Schema } from "effect"
+import { Result, Schema } from "effect"
 import { readFile } from "node:fs/promises"
 import { join } from "node:path"
 import { HOME_DIR } from "../lib/env.ts"
@@ -28,13 +28,17 @@ export type McpServer = { readonly name: string; readonly url: string }
 /** Keys a mirrored entry may have. Anything else might carry a credential. */
 const SAFE_KEYS = new Set(["url", "description", "type", "enabled", "exposure", "toolExposure", "timeout"])
 
-const ManifestJson = Schema.parseJson(
-  Schema.Struct({
-    mcpServers: Schema.Record({ key: Schema.String, value: Schema.Record({ key: Schema.String, value: Schema.Unknown }) }),
-  }),
+const decodeManifest = Schema.decodeResult(
+  Schema.fromJsonString(
+    Schema.Struct({
+      mcpServers: Schema.Record(Schema.String, Schema.Record(Schema.String, Schema.Unknown)),
+    }),
+  ),
 )
 /** The fields a mirrored entry is read for; its other keys were vetted against SAFE_KEYS. */
-const MirroredEntry = Schema.Struct({ url: Schema.String, enabled: Schema.optional(Schema.Boolean) })
+const decodeMirroredEntry = Schema.decodeUnknownResult(
+  Schema.Struct({ url: Schema.String, enabled: Schema.optional(Schema.Boolean) }),
+)
 
 export type Manifest = {
   readonly servers: readonly McpServer[]
@@ -43,42 +47,42 @@ export type Manifest = {
 }
 
 /** Pure, so the public-repo rules are testable without a file. */
-export function parseManifest(text: string): Either.Either<Manifest, string> {
-  const decoded = Schema.decodeUnknownEither(ManifestJson)(text)
-  if (Either.isLeft(decoded)) return Either.left(`${MANIFEST_PATH} is not valid MCP JSON`)
+export function parseManifest(text: string): Result.Result<Manifest, string> {
+  const decoded = decodeManifest(text)
+  if (Result.isFailure(decoded)) return Result.fail(`${MANIFEST_PATH} is not valid MCP JSON`)
 
   const servers: McpServer[] = []
   const refused: { name: string; reason: string }[] = []
-  for (const [name, entry] of Object.entries(decoded.right.mcpServers)) {
+  for (const [name, entry] of Object.entries(decoded.success.mcpServers)) {
     const extra = Object.keys(entry).filter((key) => !SAFE_KEYS.has(key))
     if (extra.length > 0) {
       refused.push({ name, reason: `has ${extra.join(", ")} (only bare-URL servers are mirrored)` })
       continue
     }
-    const fields = Schema.decodeUnknownEither(MirroredEntry)(entry)
-    if (Either.isLeft(fields)) {
+    const fields = decodeMirroredEntry(entry)
+    if (Result.isFailure(fields)) {
       refused.push({ name, reason: "no url" })
       continue
     }
-    if (fields.right.enabled === false) {
+    if (fields.success.enabled === false) {
       refused.push({ name, reason: "disabled" })
       continue
     }
-    if (!fields.right.url.startsWith("https://")) {
+    if (!fields.success.url.startsWith("https://")) {
       refused.push({ name, reason: "url is not https" })
       continue
     }
-    servers.push({ name, url: fields.right.url })
+    servers.push({ name, url: fields.success.url })
   }
-  return Either.right({ servers, refused })
+  return Result.succeed({ servers, refused })
 }
 
-export async function readManifest(): Promise<Either.Either<Manifest, string>> {
+export async function readManifest(): Promise<Result.Result<Manifest, string>> {
   let text: string
   try {
     text = await readFile(MANIFEST_PATH, "utf8")
   } catch {
-    return Either.left(`${MANIFEST_PATH} missing (dotfiles stow)`)
+    return Result.fail(`${MANIFEST_PATH} missing (dotfiles stow)`)
   }
   return parseManifest(text)
 }
@@ -134,11 +138,15 @@ const claude: Client = {
   signInHint: () => "sign in from Claude Code: /mcp",
 }
 
-const CodexServerJson = Schema.parseJson(
-  Schema.Struct({ transport: Schema.Struct({ url: Schema.optional(Schema.NullOr(Schema.String)) }) }),
+const decodeCodexServer = Schema.decodeResult(
+  Schema.fromJsonString(
+    Schema.Struct({ transport: Schema.Struct({ url: Schema.optional(Schema.NullOr(Schema.String)) }) }),
+  ),
 )
-const CodexListJson = Schema.parseJson(
-  Schema.Array(Schema.Struct({ name: Schema.String, auth_status: Schema.optional(Schema.NullOr(Schema.String)) })),
+const decodeCodexList = Schema.decodeResult(
+  Schema.fromJsonString(
+    Schema.Array(Schema.Struct({ name: Schema.String, auth_status: Schema.optional(Schema.NullOr(Schema.String)) })),
+  ),
 )
 
 const codex: Client = {
@@ -146,12 +154,12 @@ const codex: Client = {
   label: "Codex",
   find: async (name) => {
     const got = await probe(["codex", "mcp", "get", name, "--json"])
-    const server = Schema.decodeUnknownEither(CodexServerJson)(got.stdout)
-    if (!got.ok || Either.isLeft(server)) return undefined
-    const list = Schema.decodeUnknownEither(CodexListJson)((await probe(["codex", "mcp", "list", "--json"])).stdout)
-    const auth = Either.isRight(list) ? list.right.find((s) => s.name === name)?.auth_status : undefined
+    const server = decodeCodexServer(got.stdout)
+    if (!got.ok || Result.isFailure(server)) return undefined
+    const list = decodeCodexList((await probe(["codex", "mcp", "list", "--json"])).stdout)
+    const auth = Result.isSuccess(list) ? list.success.find((s) => s.name === name)?.auth_status : undefined
     return {
-      url: server.right.transport.url ?? "",
+      url: server.success.transport.url ?? "",
       // `not_logged_in` is the one answer that means "sign in"; others mean a
       // credential is configured. Unknown when the list could not be read.
       signedIn: auth === undefined || auth === null ? undefined : auth !== "not_logged_in",
@@ -253,14 +261,14 @@ export async function mcp(args: string[]): Promise<number> {
     return 1
   }
   const manifest = await readManifest()
-  if (Either.isLeft(manifest)) {
-    printError(manifest.left)
+  if (Result.isFailure(manifest)) {
+    printError(manifest.failure)
     return 1
   }
-  for (const { name, reason } of manifest.right.refused) printWarning(`${name} not mirrored — ${reason}`)
-  if (manifest.right.servers.length === 0) {
+  for (const { name, reason } of manifest.success.refused) printWarning(`${name} not mirrored — ${reason}`)
+  if (manifest.success.servers.length === 0) {
     printInfo("no servers to mirror")
     return 0
   }
-  return sub === "install" ? install(manifest.right) : status(manifest.right)
+  return sub === "install" ? install(manifest.success) : status(manifest.success)
 }

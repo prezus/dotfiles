@@ -7,8 +7,11 @@ const Vendor = Schema.Struct({
 })
 
 /** Parse the JSON representation written by the skills vendoring process. */
-export const VendorManifestJson = Schema.parseJson(
+export const VendorManifestJson = Schema.fromJsonString(
   Schema.Struct({
     vendors: Schema.Array(Vendor),
   }),
 )
+
+/** Parse the manifest's text. Throws when it does not match. */
+export const decodeVendorManifest = Schema.decodeSync(VendorManifestJson)

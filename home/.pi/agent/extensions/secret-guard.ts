@@ -28,7 +28,8 @@
  * `bun ~/.config/secret-guard/learn.ts`, plus this process's secret env vars).
  */
 
-import { createLocalBashOperations, type BashOperations, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { createLocalBashOperations, type BashOperations, type ExtensionAPI, type ExtensionContext, type ToolCallEvent } from "@earendil-works/pi-coding-agent";
+import { Effect, Option, Schema } from "effect";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import {
@@ -43,31 +44,50 @@ import {
 	usesOp,
 	type Verdict,
 } from "../../../.config/secret-guard/guard.ts";
-import { loadKnown } from "../../../.config/secret-guard/known.ts";
+import { loadKnown, type KnownValues } from "../../../.config/secret-guard/known.ts";
 import { askInRex, type Answer } from "../../../.config/secret-guard/rex.ts";
 
-const known = loadKnown();
+// Tool inputs come from the model, so a field may be missing or something other than text.
+const decodeCommand = Schema.decodeUnknownOption(Schema.Struct({ command: Schema.String }));
+const decodePath = Schema.decodeUnknownOption(Schema.Struct({ path: Schema.String }));
+
+/** A tool call that must not run. The message is what the model is told. */
+class ToolCallBlocked extends Schema.TaggedError<ToolCallBlocked>()("ToolCallBlocked", { message: Schema.String }) {}
+
+class RequestNotChecked extends Schema.TaggedError<RequestNotChecked>()("RequestNotChecked", { cause: Schema.Defect() }) {
+	override get message(): string {
+		return this.cause instanceof Error ? this.cause.message : String(this.cause);
+	}
+}
 
 /** Runs the user's command locally, masking its output as it streams. */
-function maskedOperations(onMasked: (count: number) => void): BashOperations {
+function maskedOperations(known: KnownValues, onMasked: (count: number) => void): BashOperations {
 	const local = createLocalBashOperations();
 	return {
-		exec: async (command, cwd, options) => {
-			const masker = createLineMasker({ known, op: usesOp(command) });
-			const decoder = new TextDecoder();
-			const emit = (text: string) => {
-				if (text) options.onData(Buffer.from(text));
-			};
-			try {
-				return await local.exec(command, cwd, {
-					...options,
-					onData: (data) => emit(masker.push(decoder.decode(data, { stream: true }))),
-				});
-			} finally {
-				emit(masker.push(decoder.decode()) + masker.flush());
-				if (masker.count > 0) onMasked(masker.count);
-			}
-		},
+		exec: (command, cwd, options) =>
+			Effect.suspend(() => {
+				const masker = createLineMasker({ known, op: usesOp(command) });
+				const decoder = new TextDecoder();
+				const emit = (text: string) => {
+					if (text) options.onData(Buffer.from(text));
+				};
+				// oxlint-disable-next-line effecttsgo/unknown-in-effect-catch, effecttsgo/any-unknown-in-error-context -- Pi tells an abort from a timeout by the error itself, so it goes through as it is
+				return Effect.tryPromise({
+					try: () =>
+						local.exec(command, cwd, {
+							...options,
+							onData: (data) => emit(masker.push(decoder.decode(data, { stream: true }))),
+						}),
+					catch: (error) => error,
+				}).pipe(
+					Effect.ensuring(
+						Effect.sync(() => {
+							emit(masker.push(decoder.decode()) + masker.flush());
+							if (masker.count > 0) onMasked(masker.count);
+						}),
+					),
+				);
+			}).pipe(Effect.runPromise),
 	};
 }
 
@@ -76,7 +96,7 @@ const BLOCK = "Block";
 const SHOW = "Show the whole command";
 
 /** Asks in the terminal and, in a Rex pane, in a floating window too. Both start on Block, so a stray Enter approves nothing. */
-async function approved(ctx: ExtensionContext, verdict: Verdict, detail: string): Promise<boolean> {
+const ask = (ctx: ExtensionContext, verdict: Verdict, detail: string): Effect.Effect<Answer> => {
 	const { theme } = ctx.ui;
 	const lines = commandLines(detail, verdict.findings);
 	const reasons = [...new Set(verdict.findings?.map((f) => f.reason) ?? [verdict.reason])];
@@ -91,91 +111,126 @@ async function approved(ctx: ExtensionContext, verdict: Verdict, detail: string)
 			...reasons.slice(1).map((reason) => theme.fg("warning", `  • it also ${reason}`)),
 			...(reasons.length > 1 ? [""] : []),
 			...shown.map((line) => {
-				if (typeof line === "number") return theme.fg("warning", `    ⋯ ${line} more line${line === 1 ? "" : "s"} not shown`);
+				if ("skipped" in line) return theme.fg("warning", `    ⋯ ${line.skipped} more line${line.skipped === 1 ? "" : "s"} not shown`);
 				const text = `${String(line.number).padStart(width)} │ ${line.text}`;
 				return line.risky ? theme.fg("warning", `  ▶ ${text}`) : theme.fg("muted", `    ${text}`);
 			}),
 		].join("\n");
 
-	const done = new AbortController();
-	const signal = ctx.signal ? AbortSignal.any([done.signal, ctx.signal]) : done.signal;
-	const inTerminal = async (): Promise<Answer> => {
-		const hidden = short.some((line) => typeof line === "number");
-		let choice = await ctx.ui.select(prompt(short), hidden ? [BLOCK, ALLOW, SHOW] : [BLOCK, ALLOW], { signal, blockedKind: "permission" });
-		if (choice === SHOW) choice = await ctx.ui.select(prompt(lines), [BLOCK, ALLOW], { signal, blockedKind: "permission" });
-		return choice === ALLOW ? "allow" : "block";
-	};
-	try {
-		return (await Promise.race([inTerminal(), askInRex({ agent: "pi", cwd: ctx.cwd, reasons, lines }, signal)])) === "allow";
-	} finally {
-		done.abort();
+	const choose = (shown: typeof short, options: string[]) =>
+		Effect.promise((answered) => {
+			const signal = ctx.signal ? AbortSignal.any([answered, ctx.signal]) : answered;
+			return ctx.ui.select(prompt(shown), options, { signal, blockedKind: "permission" });
+		});
+	const inTerminal = Effect.gen(function* () {
+		const hidden = short.some((line) => "skipped" in line);
+		const first = yield* choose(short, hidden ? [BLOCK, ALLOW, SHOW] : [BLOCK, ALLOW]);
+		const choice = first === SHOW ? yield* choose(lines, [BLOCK, ALLOW]) : first;
+		return choice === ALLOW ? ("allow" as const) : ("block" as const);
+	});
+	// The first answer interrupts the other prompt, which closes it.
+	return Effect.raceFirst(inTerminal, askInRex({ agent: "pi", cwd: ctx.cwd, reasons, lines }));
+};
+
+type Risk = { readonly verdict: Verdict; readonly detail: string };
+
+/** What is risky about a tool call, and the command or path to show for it. */
+function riskOf(event: ToolCallEvent, cwd: string): Risk | undefined {
+	if (event.toolName === "write" || event.toolName === "edit") {
+		const path = Option.match(decodePath(event.input), { onNone: () => "", onSome: (input) => input.path });
+		if (!path || !isSecretPath(path, cwd)) return undefined;
+		const exists = existsSync(resolve(cwd, expandHome(path)));
+		return {
+			detail: path,
+			verdict:
+				event.toolName === "write" && exists
+					? { action: "block", reason: `rewrites the whole secret file ${path}; it may hold masked values, so writing it back could destroy the real ones. Use a targeted edit, or ask the user` }
+					: { action: "ask", reason: `${event.toolName === "edit" ? "edits" : "creates"} the secret file ${path}` },
+		};
 	}
+	const input = event.toolName === "bash" ? decodeCommand(event.input) : Option.none();
+	if (Option.isNone(input)) return undefined;
+	const { command } = input.value;
+	const verdict = riskyBash(command, cwd);
+	return verdict && { verdict, detail: command };
 }
 
-export default function (pi: ExtensionAPI) {
-	pi.on("tool_call", async (event, ctx) => {
-		let verdict: Verdict | undefined;
-		let detail = "";
+/** Succeeds when the tool call may run. */
+const checkToolCall = Effect.fn("checkToolCall")(function* (event: ToolCallEvent, ctx: ExtensionContext) {
+	const risk = yield* Effect.sync(() => riskOf(event, ctx.cwd));
+	if (!risk) return;
+	const { verdict, detail } = risk;
+	if (verdict.action === "block") return yield* new ToolCallBlocked({ message: `BLOCKED by secret-guard: this ${verdict.reason}.` });
+	if (!ctx.hasUI) return yield* new ToolCallBlocked({ message: `BLOCKED by secret-guard (no UI to confirm): this ${verdict.reason}.` });
+	if ((yield* ask(ctx, verdict, detail)) === "block") {
+		return yield* new ToolCallBlocked({ message: `BLOCKED by the user via secret-guard: this ${verdict.reason}. Ask the user how to proceed.` });
+	}
+});
 
-		if (event.toolName === "write" || event.toolName === "edit") {
-			const path = typeof event.input.path === "string" ? event.input.path : "";
-			if (path && isSecretPath(path, ctx.cwd)) {
-				detail = path;
-				const exists = existsSync(resolve(ctx.cwd, expandHome(path)));
-				verdict =
-					event.toolName === "write" && exists
-						? { action: "block", reason: `rewrites the whole secret file ${path}; it may hold masked values, so writing it back could destroy the real ones. Use a targeted edit, or ask the user` }
-						: { action: "ask", reason: `${event.toolName === "edit" ? "edits" : "creates"} the secret file ${path}` };
-			}
-		} else if (event.toolName === "bash" && typeof event.input.command === "string") {
-			verdict = riskyBash(event.input.command, ctx.cwd);
-			detail = event.input.command;
-		}
+/** Wire the guard into every place Pi shows an extension what is about to run or reach the model. */
+export default function secretGuard(pi: ExtensionAPI): void {
+	const known = loadKnown();
+	const warn = (ctx: ExtensionContext, message: string) =>
+		Effect.sync(() => {
+			if (ctx.hasUI) ctx.ui.notify(message, "warning");
+		});
 
-		if (!verdict) return undefined;
-		if (verdict.action === "block") return { block: true, reason: `BLOCKED by secret-guard: this ${verdict.reason}.` };
-		if (!ctx.hasUI) return { block: true, reason: `BLOCKED by secret-guard (no UI to confirm): this ${verdict.reason}.` };
+	// A defect rejects, and Pi blocks a call whose handler failed.
+	pi.on("tool_call", (event, ctx) =>
+		checkToolCall(event, ctx).pipe(
+			Effect.match({
+				onSuccess: () => undefined,
+				onFailure: ({ message }) => ({ block: true, reason: message }),
+			}),
+			Effect.runPromise,
+		),
+	);
 
-		return (await approved(ctx, verdict, detail)) ? undefined : { block: true, reason: `BLOCKED by the user via secret-guard: this ${verdict.reason}. Ask the user how to proceed.` };
-	});
+	pi.on("tool_result", (event, ctx) =>
+		Effect.gen(function* () {
+			const op = event.toolName === "bash" && Option.exists(decodeCommand(event.input), ({ command }) => usesOp(command));
+			const content = maskDeep(event.content, { known, op });
+			const structured = "structuredContent" in event ? maskDeep(event.structuredContent, { known, op }) : undefined;
+			const count = content.count + (structured?.count ?? 0);
+			if (count === 0) return undefined;
 
-	pi.on("tool_result", async (event, ctx) => {
-		const op = event.toolName === "bash" && usesOp((event.input as { command?: unknown } | undefined)?.command);
-		const content = maskDeep(event.content, { known, op });
-		const structured = "structuredContent" in event ? maskDeep(event.structuredContent, { known, op }) : undefined;
-		const count = content.count + (structured?.count ?? 0);
-		if (count === 0) return undefined;
-
-		if (ctx.hasUI) ctx.ui.notify(`secret-guard masked ${count} secret(s) in ${event.toolName} output`, "warning");
-		return structured === undefined ? { content: content.value } : { content: content.value, structuredContent: structured.value };
-	});
+			yield* warn(ctx, `secret-guard masked ${count} secret(s) in ${event.toolName} output`);
+			return structured === undefined ? { content: content.value } : { content: content.value, structuredContent: structured.value };
+		}).pipe(Effect.runPromise),
+	);
 
 	pi.on("user_bash", (event, ctx) => {
 		if (event.excludeFromContext) return undefined;
 		return {
-			operations: maskedOperations((count) => {
-				if (ctx.hasUI) ctx.ui.notify(`secret-guard masked ${count} secret(s) in your command's output before the model saw it`, "warning");
-			}),
+			operations: maskedOperations(known, (count) =>
+				Effect.runSync(warn(ctx, `secret-guard masked ${count} secret(s) in your command's output before the model saw it`)),
+			),
 		};
 	});
 
-	pi.on("input", (event, ctx) => {
-		const masked = maskText(event.text, { known });
-		if (masked.count === 0) return { action: "continue" };
-		if (ctx.hasUI) ctx.ui.notify(`secret-guard masked ${masked.count} secret(s) in your message before sending it`, "warning");
-		return { action: "transform", text: masked.text, images: event.images };
-	});
+	pi.on("input", (event, ctx) =>
+		Effect.gen(function* () {
+			const masked = maskText(event.text, { known });
+			if (masked.count === 0) return { action: "continue" as const };
+			yield* warn(ctx, `secret-guard masked ${masked.count} secret(s) in your message before sending it`);
+			return { action: "transform" as const, text: masked.text, images: event.images };
+		}).pipe(Effect.runPromise),
+	);
 
-	// Pi sends the request unmasked if this throws, so it must not.
-	pi.on("before_provider_request", (event, ctx) => {
-		try {
-			const masked = maskDeep(event.payload, { known });
-			if (masked.count === 0) return undefined;
-			if (ctx.hasUI) ctx.ui.notify(`secret-guard masked ${masked.count} secret(s) in the outgoing request that no earlier check caught`, "warning");
-			return masked.value;
-		} catch (err) {
-			if (ctx.hasUI) ctx.ui.notify(`secret-guard could not check the outgoing request: ${err instanceof Error ? err.message : err}`, "error");
-			return undefined;
-		}
-	});
+	// Pi sends the request unmasked if this fails, so say so: it is the last check.
+	pi.on("before_provider_request", (event, ctx) =>
+		Effect.try({ try: () => maskDeep(event.payload, { known }), catch: (cause) => new RequestNotChecked({ cause }) }).pipe(
+			Effect.flatMap((masked) =>
+				masked.count === 0
+					? Effect.undefined
+					: warn(ctx, `secret-guard masked ${masked.count} secret(s) in the outgoing request that no earlier check caught`).pipe(Effect.as(masked.value)),
+			),
+			Effect.catchTag("RequestNotChecked", (error) =>
+				Effect.sync(() => {
+					if (ctx.hasUI) ctx.ui.notify(`secret-guard could not check the outgoing request: ${error.message}`, "error");
+				}),
+			),
+			Effect.runPromise,
+		),
+	);
 }

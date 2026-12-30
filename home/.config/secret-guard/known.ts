@@ -19,7 +19,7 @@ import { createHash } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { REDACTED } from "./guard.ts";
+import { REDACTED, type Masked } from "./guard.ts";
 
 export const STATE_DIR = join(process.env.XDG_STATE_HOME || join(homedir(), ".local", "state"), "secret-guard");
 export const VALUES_FILE = join(STATE_DIR, "values.json");
@@ -51,7 +51,7 @@ export function envTokens(env: NodeJS.ProcessEnv): Set<string> {
 }
 
 export interface KnownValues {
-	mask(text: string): { text: string; count: number };
+	mask(text: string): Masked;
 	/** How many hashed values and in-memory tokens are being matched. */
 	readonly size: number;
 }
@@ -61,6 +61,7 @@ type Learned = { salt: string; lengths: Set<number>; hashes: Set<string>; mtime:
 function readLearned(file: string): Learned | undefined {
 	try {
 		const mtime = statSync(file).mtimeMs;
+		// SAFETY: only learn.ts writes this file, whole and from this type.
 		const data = JSON.parse(readFileSync(file, "utf8")) as ValuesFile;
 		if (data.version !== 1) return undefined;
 		return { salt: data.salt, lengths: new Set(data.lengths), hashes: new Set(data.hashes), mtime };
@@ -103,7 +104,7 @@ export function loadKnown(options: { env?: NodeJS.ProcessEnv; file?: string } = 
 		return !!learned && learned.lengths.has(token.length) && learned.hashes.has(digest(learned.salt, token));
 	};
 
-	const scan = (text: string): { text: string; count: number } => {
+	const scan = (text: string): Masked => {
 		let count = 0;
 		const out = text.replace(TOKEN, (token) => {
 			if (token.length < MIN_LENGTH) return token;

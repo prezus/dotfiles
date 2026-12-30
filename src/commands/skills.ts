@@ -7,7 +7,6 @@
 // repo itself (its VENDORING.md). Other machines get a committed sync from the
 // `dotfiles update` → Repos pull.
 import { Result } from "better-result"
-import { Schema } from "effect"
 import { join } from "node:path"
 import {
   AGENTS_SKILLS_LINK as AGENTS_LINK,
@@ -21,7 +20,7 @@ import { detectLayout, mergeInto, readEntries } from "../lib/skills-layout.ts"
 import { runInteractiveCode } from "../lib/exec.ts"
 import { countSubdirectories, isDirectory, link, readlinkSafe } from "../lib/fs.ts"
 import { printError, printInfo, printRaw, printSuccess, printWarning } from "../lib/ui.ts"
-import { VendorManifestJson } from "../lib/vendor-manifest.ts"
+import { decodeVendorManifest } from "../lib/vendor-manifest.ts"
 
 const PI_DIR = join(HOME, ".pi", "agent")
 
@@ -111,7 +110,7 @@ async function status(): Promise<number> {
   const manifest = Bun.file(join(SKILLS_REPO, "vendor-manifest.json"))
   if (await manifest.exists()) {
     const parsed = await Result.tryPromise(async () =>
-      Schema.decodeUnknownSync(VendorManifestJson)(await manifest.text()),
+      decodeVendorManifest(await manifest.text()),
     )
     Result.match(parsed, {
       ok: (data) => {

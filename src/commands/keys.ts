@@ -245,9 +245,10 @@ function profilePath(machine: string): string {
 }
 
 /** What the page POSTs back: one entry per action it walked. */
-const CaptureJson = Schema.parseJson(
-  Schema.Array(Schema.Struct({ action: Schema.String, chord: Schema.NullOr(Schema.String) })),
+const decodeCapture = Schema.decodeResult(
+  Schema.fromJsonString(Schema.Array(Schema.Struct({ action: Schema.String, chord: Schema.NullOr(Schema.String) }))),
 )
+const decodeProfile = Schema.decodeResult(ProfileJson)
 
 /** A profile could not be read, or a capture could not be stored. */
 class ProfileFailure extends TaggedError("ProfileFailure")<{
@@ -259,8 +260,8 @@ async function writeProfile(
   machine: string,
   body: string,
 ): Promise<Result<Profile, ProfileFailure>> {
-  const decoded = Schema.decodeUnknownEither(CaptureJson)(body)
-  if (decoded._tag === "Left") {
+  const decoded = decodeCapture(body)
+  if (decoded._tag === "Failure") {
     return Result.err(
       new ProfileFailure({
         path: profilePath(machine),
@@ -278,7 +279,7 @@ async function writeProfile(
     // SAFETY: Chord is a branded string and the page produces canonical order
     // from the same table src/lib/keyboard/chord.ts uses. A hand-typed entry
     // from the manual box is trusted the same way a hand-edited profile is.
-    entries: decoded.right.map((e) => ({ action: e.action, chord: e.chord as Chord | null })),
+    entries: decoded.success.map((e) => ({ action: e.action, chord: e.chord as Chord | null })),
   }
 
   await mkdir(KEYMAPS_DIR, { recursive: true })
@@ -294,12 +295,12 @@ async function readProfile(nameOrPath: string): Promise<Result<Profile, ProfileF
     return Result.err(new ProfileFailure({ path, message: `no profile at ${path}` }))
   }
 
-  const decoded = Schema.decodeUnknownEither(ProfileJson)(await file.text())
-  if (decoded._tag === "Left") {
+  const decoded = decodeProfile(await file.text())
+  if (decoded._tag === "Failure") {
     return Result.err(new ProfileFailure({ path, message: `${path} is not a keymap profile` }))
   }
 
-  const parsed = decoded.right
+  const parsed = decoded.success
   return Result.ok({
     machine: parsed.machine,
     platform: parsed.platform,

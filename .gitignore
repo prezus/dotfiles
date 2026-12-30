@@ -124,6 +124,10 @@ home*/.pi/agent/scripts/*
 !home*/.pi/agent/extensions/
 home*/.pi/agent/extensions/*
 !home*/.pi/agent/extensions/zed.ts
+#     Shared by the extensions above; outside extensions/, so Pi doesn't load it as one.
+!home*/.pi/agent/lib/
+home*/.pi/agent/lib/*
+!home*/.pi/agent/lib/command.ts
 !home*/.pi/agent/extensions/worktrees.ts
 #     pi half of Rex's "Transfer pi Session to Host…" (home/.config/rex/transfer_pi_session/).
 !home*/.pi/agent/extensions/rex-transfer.ts
@@ -149,6 +153,17 @@ home*/.config/opencode/plugins/secret-guard/*
 !home*/.config/opencode/plugins/secret-guard/index.ts
 # NOTE: skills/ is intentionally NOT tracked here — Pi consumes the canonical pool from
 # the skills repo via ~/.pi/agent/skills -> ~/.agents/skills (see `dotfiles skills`).
+
+# ─── omp config ─────────────────────────────────────────────────────
+#     ~/.omp is omp's runtime home: agent.db holds credentials, sessions/ and
+#     history.db are transcripts. Deny by default, un-ignore what we author; on a
+#     machine without ~/.omp, stow folds it and omp writes all of that in here.
+home*/.omp/*
+!home*/.omp/agent/
+home*/.omp/agent/*
+!home*/.omp/agent/extensions/
+home*/.omp/agent/extensions/*
+!home*/.omp/agent/extensions/zed.ts
 
 # ─── Claude Code config ─────────────────────────────────────────────
 #     ~/.claude is Claude Code's runtime home — auth, sessions, history,

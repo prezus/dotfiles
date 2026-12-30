@@ -79,6 +79,7 @@ const lines = (frame: string): string[] =>
 
 const settle = async (setup: TestRendererSetup): Promise<string[]> => {
   await act(async () => {
+    // oxlint-disable-next-line t3code/no-real-time-wait-in-tests -- the panel has no signal for "every check has painted"
     await new Promise((resolve) => setTimeout(resolve, 50))
   })
   await setup.flush()
@@ -105,28 +106,26 @@ const render = async (
 // one another. Real captures read `✓ GNU Stow.—.2.4.1` (yay's row on top of
 // Stow's), `✓ rustupv—.rustc 1.98.0a·(3)toolchain(s)` (two rows superimposed)
 // and `↓─25─below───` (the scroll hint on top of the rule).
-for (const [width, height] of [
+test.each([
   [100, 40],
   [100, 24],
   [80, 20],
   [60, 14],
   [40, 10],
-] as const) {
-  test(`${width}x${height}: content never overruns the footer`, async () => {
-    await render(width, height, async (setup) => {
-      const frame = await settle(setup)
-      // The hint is the last thing on screen and it arrives whole. It may wrap
-      // on a narrow terminal — 40 columns splits it — so reassemble rather than
-      // demand one line; what must not happen is the list overrunning it and
-      // leaving only its tail, ` run · q quit`.
-      const hintAt = frame.findIndex((l) => l.includes("↑↓ nav"))
-      expect(hintAt).toBeGreaterThan(-1)
-      expect(frame.slice(hintAt).map((l) => l.trim()).join("")).toBe(KEY_HINT)
-      // Exactly one rule: a duplicate means something was drawn over it.
-      expect(frame.filter((l) => RULE.test(l))).toHaveLength(1)
-    })
+])("%dx%d: content never overruns the footer", async (width, height) => {
+  await render(width, height, async (setup) => {
+    const frame = await settle(setup)
+    // The hint is the last thing on screen and it arrives whole. It may wrap
+    // on a narrow terminal — 40 columns splits it — so reassemble rather than
+    // demand one line; what must not happen is the list overrunning it and
+    // leaving only its tail, ` run · q quit`.
+    const hintAt = frame.findIndex((l) => l.includes("↑↓ nav"))
+    expect(hintAt).toBeGreaterThan(-1)
+    expect(frame.slice(hintAt).map((l) => l.trim()).join("")).toBe(KEY_HINT)
+    // Exactly one rule: a duplicate means something was drawn over it.
+    expect(frame.filter((l) => RULE.test(l))).toHaveLength(1)
   })
-}
+})
 
 test("no check row is drawn on top of another", async () => {
   // Superimposed rows are the signature failure: two messages, one line. Every

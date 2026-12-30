@@ -2,7 +2,8 @@
 //
 // The stowed settings file is the manifest. Pi's package directory is runtime
 // state, so this command rebuilds it from that manifest rather than tracking it.
-import { Either, Schema } from "effect"
+import { TaggedError } from "better-result"
+import { Result, Schema } from "effect"
 import { mkdir, readFile, writeFile } from "node:fs/promises"
 import { join } from "node:path"
 import { HOME, HOME_DIR } from "../lib/env.ts"
@@ -51,28 +52,24 @@ export type PiGitPackageStatus = PiGitPackage & {
 }
 
 /** Expected failure while reading or parsing the tracked Pi settings. */
-export class PiSettingsError extends Error {
-  readonly _tag = "PiSettingsError" as const
+export class PiSettingsError extends TaggedError("PiSettingsError")<{ message: string }>() {}
 
-  constructor(message: string) {
-    super(message)
-  }
-}
-
-const PiSettingsJson = Schema.parseJson(
-  Schema.Struct({
-    lastChangelogVersion: Schema.optional(Schema.String),
-    theme: Schema.optional(Schema.String),
-    defaultProvider: Schema.optional(Schema.String),
-    defaultModel: Schema.optional(Schema.String),
-    defaultThinkingLevel: Schema.optional(Schema.String),
-    quietStartup: Schema.optional(Schema.Boolean),
-    npmCommand: Schema.optional(Schema.Array(Schema.String)),
-    packages: Schema.Array(Schema.String),
-  }),
+const decodeSettings = Schema.decodeResult(
+  Schema.fromJsonString(
+    Schema.Struct({
+      lastChangelogVersion: Schema.optional(Schema.String),
+      theme: Schema.optional(Schema.String),
+      defaultProvider: Schema.optional(Schema.String),
+      defaultModel: Schema.optional(Schema.String),
+      defaultThinkingLevel: Schema.optional(Schema.String),
+      quietStartup: Schema.optional(Schema.Boolean),
+      npmCommand: Schema.optional(Schema.Array(Schema.String)),
+      packages: Schema.Array(Schema.String),
+    }),
+  ),
 )
-const InstalledPackageJson = Schema.parseJson(Schema.Struct({ version: Schema.String }))
-const RegistryVersionJson = Schema.parseJson(Schema.String)
+const decodeInstalledPackage = Schema.decodeResult(Schema.fromJsonString(Schema.Struct({ version: Schema.String })))
+const decodeRegistryVersion = Schema.decodeResult(Schema.fromJsonString(Schema.String))
 
 type ParsedSettings = {
   readonly rawText: string
@@ -155,12 +152,12 @@ export function parseGitPackageSource(source: string): PiGitPackage | undefined 
 }
 
 function parseSettings(text: string): PiResult<ParsedSettings> {
-  const decoded = Schema.decodeUnknownEither(PiSettingsJson)(text)
-  if (Either.isLeft(decoded)) {
-    return { _tag: "err", error: new PiSettingsError("Pi settings do not match the managed format") }
+  const decoded = decodeSettings(text)
+  if (Result.isFailure(decoded)) {
+    return { _tag: "err", error: new PiSettingsError({ message: "Pi settings do not match the managed format" }) }
   }
 
-  const settings = decoded.right
+  const settings = decoded.success
   const plugins: PiPlugin[] = []
   const gitPackages: PiGitPackage[] = []
   for (const entry of settings.packages) {
@@ -176,7 +173,7 @@ function parseSettings(text: string): PiResult<ParsedSettings> {
     }
     return {
       _tag: "err",
-      error: new PiSettingsError(`dotfiles pi supports npm: and git:host/owner/repo packages only: ${entry}`),
+      error: new PiSettingsError({ message: `dotfiles pi supports npm: and git:host/owner/repo packages only: ${entry}` }),
     }
   }
   return { _tag: "ok", value: { rawText: text, plugins, gitPackages } }
@@ -186,7 +183,7 @@ async function loadSettings(path: string, runtime: PiPluginRuntime): Promise<PiR
   try {
     return parseSettings(await runtime.readFile(path))
   } catch {
-    return { _tag: "err", error: new PiSettingsError(`Cannot read Pi settings: ${path}`) }
+    return { _tag: "err", error: new PiSettingsError({ message: `Cannot read Pi settings: ${path}` }) }
   }
 }
 
@@ -197,8 +194,8 @@ async function installedVersion(
 ): Promise<string | undefined> {
   try {
     const text = await runtime.readFile(join(npmDir, "node_modules", packageName, "package.json"))
-    const decoded = Schema.decodeUnknownEither(InstalledPackageJson)(text)
-    return Either.isRight(decoded) ? decoded.right.version : undefined
+    const decoded = decodeInstalledPackage(text)
+    return Result.isSuccess(decoded) ? decoded.success.version : undefined
   } catch {
     return undefined
   }
@@ -426,8 +423,8 @@ async function reconcileGitPackages(
 async function latestVersion(name: string, runtime: PiPluginRuntime): Promise<string | undefined> {
   const result = await runtime.probe(["bun", "pm", "view", name, "version", "--json"])
   if (!result.ok) return undefined
-  const decoded = Schema.decodeUnknownEither(RegistryVersionJson)(result.stdout)
-  return Either.isRight(decoded) && EXACT_VERSION.test(decoded.right) ? decoded.right : undefined
+  const decoded = decodeRegistryVersion(result.stdout)
+  return Result.isSuccess(decoded) && EXACT_VERSION.test(decoded.success) ? decoded.success : undefined
 }
 
 /** The newest `vX.Y.Z` release tag upstream, "gone" when the repo is not there for us, or undefined. */
@@ -455,7 +452,7 @@ function settingsWithSources(settings: ParsedSettings, replacements: ReadonlyMap
     if (occurrences !== 1) {
       return {
         _tag: "err",
-        error: new PiSettingsError(`Expected one declaration for ${from}, found ${occurrences}`),
+        error: new PiSettingsError({ message: `Expected one declaration for ${from}, found ${occurrences}` }),
       }
     }
     text = text.replace(needle, JSON.stringify(to))

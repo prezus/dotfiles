@@ -12,7 +12,6 @@
 // Keeping the data layer renderer-free is what lets a breaking OpenTUI bump
 // touch one directory instead of the whole command.
 import { Result } from "better-result"
-import { Schema } from "effect"
 import { systemLoginShell } from "../fish.ts"
 import { goBinDir } from "../langtools.ts"
 import { readPiGitPackageStatuses, readPiPluginStatuses } from "../pi.ts"
@@ -46,7 +45,7 @@ import { readEntries } from "../../lib/skills-layout.ts"
 import { IS_OMARCHY, PLATFORM, type Platform } from "../../lib/platform.ts"
 import { backend } from "../../lib/pkgbackend.ts"
 import { checkTaps, remedyFor } from "../../lib/brewtaps.ts"
-import { VendorManifestJson } from "../../lib/vendor-manifest.ts"
+import { decodeVendorManifest } from "../../lib/vendor-manifest.ts"
 
 export type Status = "ok" | "warn" | "fail" | "info"
 
@@ -501,7 +500,7 @@ const vendoredCheck: Check = {
     if (!(await manifest.exists())) return { status: "info", message: "" }
 
     const parsed = await Result.tryPromise(async () =>
-      Schema.decodeUnknownSync(VendorManifestJson)(await manifest.text()),
+      decodeVendorManifest(await manifest.text()),
     )
     return Result.match(parsed, {
       // One line per vendor, not all of them joined: the joined form ran to 235

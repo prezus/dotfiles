@@ -9,6 +9,7 @@ import { digest, loadKnown, tokensOf, type ValuesFile } from "./known.ts";
 import { envSecrets } from "./learn.ts";
 import { draw, firstScroll, press, type State } from "./window.ts";
 
+/* oxlint-disable no-useless-concat -- split so that secret scanners don't take these for real ones */
 const githubToken = "ghp" + "_" + "a1B2c3D4e5".repeat(4);
 // No known format: only masking by value can catch it.
 const password = "horse" + "Battery" + "47staple";
@@ -260,7 +261,7 @@ describe("showing a command", () => {
 
 	test("a long command is cut down to them, and says how much is missing", () => {
 		const cmd = [...Array(10).fill("ls"), "sudo id", ...Array(5).fill("ls")].join("\n");
-		expect(excerpt(lines(cmd)).map((l) => (typeof l === "number" ? -l : l.number))).toEqual([-9, 10, 11, 12, -4]);
+		expect(excerpt(lines(cmd)).map((l) => ("skipped" in l ? -l.skipped : l.number))).toEqual([-9, 10, 11, 12, -4]);
 	});
 
 	test("control characters cannot rewrite the prompt", () => {

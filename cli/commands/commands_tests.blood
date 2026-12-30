@@ -393,6 +393,24 @@ test "Pi plugins install into their own directory with its own package.json" {
     }
 }
 
+test "Pi install fetches the Effect version our extensions import, and says when it is still missing" {
+    provide { std.sys.Host } {
+        let d = std.r#test.TempDir.with_prefix("cmd")?
+        defer std.r#test.TempDir.close_quiet(move d)
+        provide { Vars.Live(path_of(d)) } { provide { Screen.Answering(false) } {
+            let m = machine(d, .Darwin, .Macos)
+            write_file(pi_settings_path(m), "{\"packages\":[]}")?
+            write_file(std.path.join(m.root, "package.json"), "{\"dependencies\":{\"effect\":\"4.1.0\"}}")?
+            program(d, "bun", "echo \"$$PWD $$*\" >> \"$$LOG\"")?
+            assert pi(m, ["install"], Look { plain: true, tty: false })? == 1
+            assert (read_file("${d.path()}/log")? ?? "").contains("install --frozen-lockfile\n")
+            write_file(std.path.join(m.root, "node_modules/effect/package.json"), "{\"version\":\"4.1.0\"}")?
+            assert extension_drift(m).is_none()
+            assert pi(m, ["install"], Look { plain: true, tty: false })? == 0
+        } }
+    }
+}
+
 test "a config with unpaired markers is not touched by either writer" {
     provide { std.sys.Host } {
         let d = std.r#test.TempDir.with_prefix("cmd")?

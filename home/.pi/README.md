@@ -30,8 +30,16 @@ directory.
 
 ## Extensions
 
+Our own extensions are written with [Effect](https://effect.website): failures are typed
+errors, and each handler runs one Effect at the edge. `agent/lib/command.ts` is the shared way
+to run a program. Pi and omp find `effect` in this repo's `node_modules`, and **Pi does not
+start when it is missing**; `dotfiles pi install` and `dotfiles update` install it, and
+`dotfiles doctor` checks it. OpenCode gives its plugins its own copy, so `package.json` pins the
+version OpenCode ships: move the two together. The vendored extensions keep their upstream form.
+
 Run `/zed` from any Pi session to open `ctx.cwd` in Zed. It uses macOS `open`
-on Darwin and the `zeditor` CLI supplied by the Arch package on Linux.
+on Darwin and the `zeditor` CLI supplied by the Arch package on Linux. omp has the same
+command: `home/.omp/agent/extensions/zed.ts` re-exports this file.
 
 Run `/worktrees` inside a `.bare` repository to list its worktrees (branch, changed-file
 count), fetch, create one (`git wt add`), check out a remote branch detached

@@ -126,6 +126,11 @@ priv fn pull_repos(m: Machine, mut self_changed: bool) -> StepOutcome needs { Va
         failed.push("dotfiles pull")
         warning("dotfiles pull skipped/failed")
     }
+    // before the user next starts Pi, which does not start without them
+    if extension_drift(m).is_some() && install_extension_packages(m) != 0 {
+        failed.push("extension packages")
+        warning("Pi will not start until `dotfiles pi install` succeeds")
+    }
     let after = head_of(m.root)
     if is_directory(std.path.join(m.skills_repo, ".git")) {
         if Screen.run(["git", "-C", m.skills_repo.clone(), "pull", "--ff-only"], "", false) == 0 {

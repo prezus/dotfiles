@@ -7,21 +7,19 @@
   "scripts": {
     "typecheck": "tsc --noEmit",
     "test": "bun test ./src ./home/.config/secret-guard",
-    "lint": "oxlint"
+    "lint": "tools/oxlint/lint.sh"
   },
   "dependencies": {
     "@opentui/core": "0.4.5",
     "@opentui/react": "0.4.5",
     "better-result": "^2.10.0",
-    "effect": "^3.22.1",
+    "effect": "4.1.0",
     "libghostty-vt": "0.6.3",
     "react": "19.2.8"
   },
   "devDependencies": {
-    "@oxlint/plugins": "1.79.0",
     "@types/bun": "1.3.14",
     "@types/react": "19.2.17",
-    "oxlint": "1.79.0",
     "typescript": "7.0.2"
   }
 }

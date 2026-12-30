@@ -137,7 +137,7 @@ if (import.meta.main) {
 	process.stdin.on("data", (data) => {
 		if (Date.now() - opened < 500) return;
 		const result = press(data.toString(), state, screen);
-		if (typeof result === "string") {
+		if (result === "allow" || result === "block") {
 			writeFileSync(join(dir, "answer"), result);
 			process.stdout.write("\x1b[?1000l\x1b[?1006l\x1b[?7h\x1b[?25h\x1b[?1049l");
 			process.exit(0);

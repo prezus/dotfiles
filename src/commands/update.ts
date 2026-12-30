@@ -166,9 +166,15 @@ async function pullRepos(): Promise<{ ok: boolean; selfChanged: boolean; detail?
   // Bun loaded this module up front so we are safe *now*, but the code on disk
   // no longer matches what is running.
   const changed = await probe(["git", "-C", DOTFILES_DIR, "diff", "--name-only", before, after])
-  const touchedSelf = changed.stdout
-    .split("\n")
-    .some((f) => f.startsWith("cli/") || f.startsWith("src/") || f === "bun.lock" || f === "package.json" || f === "dotfiles")
+  const files = changed.stdout.split("\n")
+  // Pi's extensions import Effect from this repo's node_modules, and Pi does not start without it.
+  if (files.includes("bun.lock") && (await runInteractiveCode(["bun", "install", "--frozen-lockfile"], { cwd: DOTFILES_DIR })) !== 0) {
+    failed.push("extension packages")
+    printWarning("Pi will not start until `dotfiles pi install` succeeds")
+  }
+  const touchedSelf = files.some(
+    (f) => f.startsWith("cli/") || f.startsWith("src/") || f === "bun.lock" || f === "package.json" || f === "dotfiles",
+  )
   return outcome(touchedSelf)
 }
 

@@ -128,6 +128,7 @@ test("a failed build falls back, leaves no half binary, and is not repeated", as
   expect(await builds()).toBe(1)
   // what was wrong may have passed, so it is tried again after a while
   const cache = join(home, ".cache/dotfiles-cli")
+  // oxlint-disable-next-line t3code/no-wall-clock-in-tests -- ages a file for the shim's `find -mmin`; nothing is timed
   const old = new Date(Date.now() - 11 * 60_000)
   for (const n of await readdir(cache)) if (n.endsWith(".failed")) await utimes(join(cache, n), old, old)
   run("doctor")

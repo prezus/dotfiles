@@ -2,13 +2,15 @@
 // Adapted from dmmulroy/.dotfiles (pi-worktrees). The git work is `git wt`
 // (home/.local/bin/git-wt), so Pi, the shell and the worktrees skill share one implementation.
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { Effect } from "effect";
 import { realpathSync } from "node:fs";
 import { basename, sep } from "node:path";
+import { runCommand, type CommandFailed } from "../lib/command.ts";
 
 export type Worktree = {
   readonly path: string;
   readonly head: string;
-  readonly branch?: string;
+  readonly branch: string | undefined;
   readonly bare: boolean;
   readonly locked: boolean;
   readonly prunable: boolean;
@@ -27,7 +29,7 @@ export function parseWorktrees(text: string): Worktree[] {
       return {
         path: value("worktree") ?? "",
         head: value("HEAD") ?? "",
-        ...(branch === undefined ? {} : { branch }),
+        branch,
         bare: has("bare"),
         locked: has("locked"),
         prunable: has("prunable"),
@@ -35,110 +37,139 @@ export function parseWorktrees(text: string): Worktree[] {
     });
 }
 
-function real(path: string): string {
-  try {
-    return realpathSync(path);
-  } catch {
-    return path;
-  }
-}
+/** A worktree as the menu shows it. */
+type Row = { readonly worktree: Worktree; readonly current: boolean; readonly label: string };
 
-export default function worktrees(pi: ExtensionAPI): void {
-  const run = async (command: string, args: string[], cwd: string) => {
-    const r = await pi.exec(command, args, { cwd });
-    return { ok: r.code === 0, out: r.stdout.trim(), err: (r.stderr || r.stdout).trim() || `exit ${r.code}` };
-  };
+const NEW = "+ New worktree…";
+const REVIEW = "+ Review a remote branch (detached)…";
+const FETCH = "↻ Fetch origin";
+const OPEN = "Open in a new Rex tab";
+const REMOVE = "Remove";
+const REMOVE_WITH_BRANCH = "Remove and delete branch if merged";
+
+/** The path with symlinks resolved, or as given when it no longer exists. */
+const realPath = (path: string): Effect.Effect<string> =>
+  Effect.try({ try: () => realpathSync(path), catch: () => path }).pipe(Effect.catch(Effect.succeed));
+
+const listRows = Effect.fn("listRows")(function* (pi: ExtensionAPI, root: string, here: string) {
+  const list = yield* runCommand(pi, "git", ["-C", root, "worktree", "list", "--porcelain"], { cwd: root });
+  return yield* Effect.forEach(
+    parseWorktrees(list.stdout).filter((w) => !w.bare),
+    Effect.fnUntraced(function* (worktree) {
+      const state = yield* runCommand(pi, "git", ["-C", worktree.path, "status", "--porcelain"], { cwd: root }).pipe(
+        Effect.match({
+          onSuccess: ({ stdout }) => {
+            const changed = stdout.split("\n").filter(Boolean).length;
+            return changed === 0 ? "clean" : `${changed} changed`;
+          },
+          onFailure: () => "status unavailable",
+        }),
+      );
+      const path = yield* realPath(worktree.path);
+      const current = here === path || here.startsWith(path + sep);
+      const flags = [current && "current", worktree.locked && "locked", worktree.prunable && "prunable"].filter(Boolean);
+      const label = `${basename(worktree.path)}  ${worktree.branch ?? `detached ${worktree.head.slice(0, 8)}`}  ${state}${flags.length ? `  (${flags.join(", ")})` : ""}`;
+      return { worktree, current, label } satisfies Row;
+    }),
+    { concurrency: "unbounded" },
+  );
+});
+
+/** The menu, over one session. Dialogs resolve to undefined when the user cancels them. */
+const worktreeMenu = Effect.fn("worktreeMenu")(function* (pi: ExtensionAPI, ctx: ExtensionCommandContext) {
+  const notify = (message: string, type: "info" | "warning" | "error") => Effect.sync(() => ctx.ui.notify(message, type));
+  const select = (title: string, options: string[]) => Effect.promise((signal) => ctx.ui.select(title, options, { signal }));
+  const input = (title: string, placeholder: string) => Effect.promise((signal) => ctx.ui.input(title, placeholder, { signal }));
+  const confirm = (title: string, message: string) => Effect.promise((signal) => ctx.ui.confirm(title, message, { signal }));
+
+  const showingFetch = <A, E>(effect: Effect.Effect<A, E>): Effect.Effect<A, E> =>
+    Effect.sync(() => ctx.ui.setStatus("worktrees", "worktrees: fetching…")).pipe(
+      Effect.andThen(effect),
+      Effect.ensuring(Effect.sync(() => ctx.ui.setStatus("worktrees", undefined))),
+    );
 
   // Outside Rex there is no tab to open, so say where the worktree is instead.
-  async function open(ctx: ExtensionCommandContext, path: string): Promise<void> {
-    if (!process.env.REX_BLOCK) {
-      ctx.ui.notify(`Worktree at ${path} (not in Rex, so no tab was opened)`, "info");
-      return;
+  const open = (path: string): Effect.Effect<void> =>
+    process.env.REX_BLOCK
+      ? runCommand(pi, "rex", ["window", "new", basename(path), "-c", path, "--", "pi"], { cwd: ctx.cwd }).pipe(
+          Effect.matchEffect({
+            onSuccess: () => notify(`Opened ${basename(path)} in a new Rex tab`, "info"),
+            onFailure: (error) => notify(`rex: ${error.message}`, "error"),
+          }),
+        )
+      : notify(`Worktree at ${path} (not in Rex, so no tab was opened)`, "info");
+
+  const addThenOpen = (args: ReadonlyArray<string>): Effect.Effect<void, CommandFailed> =>
+    showingFetch(runCommand(pi, "git", ["wt", ...args], { cwd: ctx.cwd })).pipe(
+      Effect.flatMap(({ stdout }) => open(stdout.split("\n").at(-1) ?? "")),
+    );
+
+  const fetch = (root: string): Effect.Effect<void> =>
+    showingFetch(runCommand(pi, "git", ["-C", root, "fetch", "--prune", "origin"], { cwd: root })).pipe(
+      Effect.matchEffect({
+        onSuccess: () => notify("Fetched origin", "info"),
+        onFailure: (error) => notify(error.message, "error"),
+      }),
+    );
+
+  const remove = Effect.fn("removeWorktree")(function* (root: string, { worktree, current }: Row, withBranch: boolean) {
+    const dir = basename(worktree.path);
+    // git removes the worktree you are standing in without complaint, so refuse here.
+    if (current) return yield* notify(`This session runs in ${dir}; remove it from another worktree`, "warning");
+    const what = withBranch ? `${worktree.path}\nand branch ${worktree.branch} if merged` : worktree.path;
+    if (!(yield* confirm(`Remove ${dir}?`, what))) return;
+    // git wt remove refuses a worktree with changes or untracked files; we never force.
+    yield* runCommand(pi, "git", ["wt", "remove", worktree.path, ...(withBranch ? ["--branch"] : [])], { cwd: root }).pipe(
+      Effect.matchEffect({
+        onSuccess: ({ stdout, stderr }) => {
+          const said = stderr || stdout;
+          return notify(`Removed ${dir}${said.includes("kept branch") ? ` (${said})` : ""}`, "info");
+        },
+        onFailure: (error) => notify(error.message, "error"),
+      }),
+    );
+  });
+
+  const { stdout: root } = yield* runCommand(pi, "git", ["wt", "root"], { cwd: ctx.cwd });
+  const here = yield* realPath(ctx.cwd);
+
+  while (true) {
+    const rows = yield* listRows(pi, root, here);
+    const choice = yield* select(`Worktrees in ${basename(root)}`, [NEW, REVIEW, FETCH, ...rows.map((row) => row.label)]);
+    if (choice === undefined) return;
+
+    if (choice === FETCH) {
+      yield* fetch(root);
+      continue;
     }
-    const r = await run("rex", ["window", "new", basename(path), "-c", path, "--", "pi"], ctx.cwd);
-    ctx.ui.notify(r.ok ? `Opened ${basename(path)} in a new Rex tab` : `rex: ${r.err}`, r.ok ? "info" : "error");
-  }
+    if (choice === NEW) {
+      const branch = (yield* input("Branch", "topic/name"))?.trim();
+      if (!branch) continue;
+      const base = (yield* input("Base (blank = origin's default branch)", ""))?.trim();
+      if (base === undefined) continue;
+      return yield* addThenOpen(["add", branch, ...(base ? [base] : [])]);
+    }
+    if (choice === REVIEW) {
+      const branch = (yield* input("Remote branch to review", "someone/feature"))?.trim();
+      if (!branch) continue;
+      return yield* addThenOpen(["review", branch]);
+    }
 
-  async function addThenOpen(ctx: ExtensionCommandContext, args: string[]): Promise<void> {
-    ctx.ui.setStatus("worktrees", "worktrees: fetching…");
-    const r = await run("git", ["wt", ...args], ctx.cwd);
-    ctx.ui.setStatus("worktrees", undefined);
-    if (!r.ok) return ctx.ui.notify(r.err, "error");
-    await open(ctx, r.out.split("\n").at(-1) ?? "");
+    const row = rows.find(({ label }) => label === choice);
+    if (!row) continue;
+    const { path, branch } = row.worktree;
+    const action = yield* select(basename(path), [OPEN, REMOVE, ...(branch ? [REMOVE_WITH_BRANCH] : []), "Back"]);
+    if (action === OPEN) return yield* open(path);
+    if (action === REMOVE || action === REMOVE_WITH_BRANCH) yield* remove(root, row, action === REMOVE_WITH_BRANCH);
   }
+}, (menu, _pi, ctx) => menu.pipe(Effect.catchTag("CommandFailed", (error) => Effect.sync(() => ctx.ui.notify(error.message, "error")))));
 
+/** Register `/worktrees`. */
+export default function worktrees(pi: ExtensionAPI): void {
   pi.registerCommand("worktrees", {
     description: "List, create, review, open and remove worktrees (git wt)",
     handler: async (_args, ctx) => {
-      if (!ctx.hasUI) return;
-      const rootResult = await run("git", ["wt", "root"], ctx.cwd);
-      if (!rootResult.ok) return ctx.ui.notify(rootResult.err, "error");
-      const root = rootResult.out;
-      const here = real(ctx.cwd);
-
-      while (true) {
-        const list = await run("git", ["-C", root, "worktree", "list", "--porcelain"], root);
-        if (!list.ok) return ctx.ui.notify(list.err, "error");
-        const trees = parseWorktrees(list.out).filter((w) => !w.bare);
-        const changes = await Promise.all(
-          trees.map(async (w) => {
-            const s = await run("git", ["-C", w.path, "status", "--porcelain"], root);
-            return s.ok ? s.out.split("\n").filter(Boolean).length : undefined;
-          }),
-        );
-        const isCurrent = (w: Worktree) => here === real(w.path) || here.startsWith(real(w.path) + sep);
-
-        const NEW = "+ New worktree…";
-        const REVIEW = "+ Review a remote branch (detached)…";
-        const FETCH = "↻ Fetch origin";
-        const rows = trees.map((w, i) => {
-          const n = changes[i];
-          const state = n === undefined ? "status unavailable" : n === 0 ? "clean" : `${n} changed`;
-          const flags = [isCurrent(w) && "current", w.locked && "locked", w.prunable && "prunable"].filter(Boolean);
-          return `${basename(w.path)}  ${w.branch ?? `detached ${w.head.slice(0, 8)}`}  ${state}${flags.length ? `  (${flags.join(", ")})` : ""}`;
-        });
-        const choice = await ctx.ui.select(`Worktrees in ${basename(root)}`, [NEW, REVIEW, FETCH, ...rows]);
-        if (choice === undefined) return;
-
-        if (choice === FETCH) {
-          ctx.ui.setStatus("worktrees", "worktrees: fetching…");
-          const r = await run("git", ["-C", root, "fetch", "--prune", "origin"], root);
-          ctx.ui.setStatus("worktrees", undefined);
-          ctx.ui.notify(r.ok ? "Fetched origin" : r.err, r.ok ? "info" : "error");
-          continue;
-        }
-        if (choice === NEW) {
-          const branch = (await ctx.ui.input("Branch", "topic/name"))?.trim();
-          if (!branch) continue;
-          const base = await ctx.ui.input("Base (blank = origin's default branch)", "");
-          if (base === undefined) continue;
-          return addThenOpen(ctx, ["add", branch, ...(base.trim() ? [base.trim()] : [])]);
-        }
-        if (choice === REVIEW) {
-          const branch = (await ctx.ui.input("Remote branch to review", "someone/feature"))?.trim();
-          if (!branch) continue;
-          return addThenOpen(ctx, ["review", branch]);
-        }
-
-        const w = trees[rows.indexOf(choice)];
-        if (!w) continue;
-        const dir = basename(w.path);
-        const actions = ["Open in a new Rex tab", "Remove", ...(w.branch ? ["Remove and delete branch if merged"] : []), "Back"];
-        const action = await ctx.ui.select(dir, actions);
-        if (action === "Open in a new Rex tab") return open(ctx, w.path);
-        if (action !== "Remove" && action !== "Remove and delete branch if merged") continue;
-
-        // git removes the worktree you are standing in without complaint, so refuse here.
-        if (isCurrent(w)) {
-          ctx.ui.notify(`This session runs in ${dir}; remove it from another worktree`, "warning");
-          continue;
-        }
-        const withBranch = action !== "Remove";
-        if (!(await ctx.ui.confirm(`Remove ${dir}?`, withBranch ? `${w.path}\nand branch ${w.branch} if merged` : w.path))) continue;
-        // git wt remove refuses a worktree with changes or untracked files; we never force.
-        const r = await run("git", ["wt", "remove", w.path, ...(withBranch ? ["--branch"] : [])], root);
-        ctx.ui.notify(r.ok ? `Removed ${dir}${r.err.includes("kept branch") ? ` (${r.err})` : ""}` : r.err, r.ok ? "info" : "error");
-      }
+      if (ctx.hasUI) await Effect.runPromise(worktreeMenu(pi, ctx));
     },
   });
 }

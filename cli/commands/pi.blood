@@ -112,9 +112,39 @@ pub fn pi_mismatch(m: Machine, p: PiPackage) -> Option<str> needs { Vars, std.sy
     .Some("${p.name}: declared $pin, checked out ${first_chars(have, 10)}")
 }
 
+/// A package.json of this repo or its packages. One that is missing or broken has no fields.
+priv fn manifest(m: Machine, path: str) -> std.json.Value needs { std.sys.Fs } {
+    let text = try { read_file(std.path.join(m.root, path))? } catch { std.sys.IoError { .. } => .None }
+    json(text ?? "") ?? .Null
+}
+
+/// Why our own extensions cannot load, or `None` when they can. They import Effect, which Pi and omp
+/// find in this repo's node_modules, and Pi does not start when an extension's import is missing.
+pub fn extension_drift(m: Machine) -> Option<str> needs { std.sys.Fs } {
+    let declared = json_field(manifest(m, "package.json"), "dependencies") ?? .Null
+    let .Some(want) = json_text(declared, "effect") else { return .None }
+    let have = json_text(manifest(m, "node_modules/effect/package.json"), "version")
+    if have == .Some(want.clone()) { return .None }
+    .Some("effect: extensions need $want, installed ${have ?? "none"}")
+}
+
+/// Installs what our own extensions import. The TypeScript CLI's packages come along: they share a lockfile.
+pub fn install_extension_packages(m: Machine) -> u8 needs { Vars, Screen, std.sys.Fs } {
+    if !ensure_bun(m) {
+        error("Bun is required to install the packages Pi's extensions import")
+        return 1
+    }
+    info("Installing the packages our own extensions import")
+    Screen.run(["bun", "install", "--frozen-lockfile"], m.root, false)
+}
+
 priv fn pi_verify(m: Machine) -> u8 needs { Vars, Screen, std.sys.Fs, std.sys.Process } fails { BadPiSettings } {
     let s = read_pi_settings(m)?
     let bad = false
+    if extension_drift(m) is .Some(why) {
+        warning(why)
+        bad = true
+    }
     for list in [s.npm.clone(), s.git.clone()] {
         for p in list {
             if pi_drift(m, p) is .Some(why) {
@@ -196,6 +226,13 @@ priv fn pi_install(m: Machine) -> u8 needs { Vars, Screen, std.sys.Fs, std.sys.P
         }
     }
     if unpinned { return 1 }
+    if extension_drift(m).is_some() {
+        let code = install_extension_packages(m)
+        if code != 0 {
+            error("Installing the packages Pi's extensions import failed")
+            return code
+        }
+    }
     if s.npm.len() > 0 {
         if !ensure_bun(m) {
             error("Bun is required to install Pi plugins")

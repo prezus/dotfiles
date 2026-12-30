@@ -1,5 +1,5 @@
 /**
- * Secret Guard for OpenCode (v2 plugin API)
+ * Secret Guard for OpenCode (v2 plugin API, Effect flavour)
  *
  * The rules live in ~/.config/secret-guard/guard.ts, shared with the Pi adapter;
  * this file wires them into each place OpenCode lets a plugin see what is about
@@ -25,26 +25,40 @@
  * OpenCode's tools served over MCP, so every hook above applies to it unchanged.
  */
 
-import { Plugin } from "@opencode/plugin";
+import { Plugin, Tool } from "@opencode/plugin/effect";
+import { Effect, Option, Schema } from "effect"; // OpenCode's own copy, at runtime
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import { commandLines, expandHome, isSecretPath, maskDeep, maskText, riskyBash, usesOp, type Verdict } from "../../../secret-guard/guard.ts";
 import { loadKnown } from "../../../secret-guard/known.ts";
 
-const known = loadKnown();
 const ACTION = "secret-guard";
 
-const str = (input: unknown, key: string): string | undefined => {
-	const v = (input as Record<string, unknown> | undefined)?.[key];
-	return typeof v === "string" ? v : undefined;
-};
+/** A tool call as the model made it. */
+type ToolCall = { readonly tool: string; readonly input: unknown };
+
+// One field at a time: a broken `workdir` must not hide the command next to it.
+const decodeCommand = Schema.decodeUnknownOption(Schema.Struct({ command: Schema.String }));
+const decodeWorkdir = Schema.decodeUnknownOption(Schema.Struct({ workdir: Schema.String }));
+const decodePatch = Schema.decodeUnknownOption(Schema.Struct({ patchText: Schema.String }));
+const decodePath = Schema.decodeUnknownOption(Schema.Struct({ path: Schema.String }));
+
+const commandOf = ({ input }: ToolCall): string => Option.match(decodeCommand(input), { onNone: () => "", onSome: ({ command }) => command });
+
+class RequestNotChecked extends Schema.TaggedError<RequestNotChecked>()("RequestNotChecked", { cause: Schema.Defect() }) {}
 
 // Both patch dialects name their files in headers: `*** Update File: x` and `+++ b/x`.
 const PATCH_PATH = /^(?:\*\*\* (?:Add|Update|Delete) File: |\*\*\* Move to: |(?:\+\+\+|---) (?:[ab]\/)?)(.+)$/gm;
-const patchPaths = (text: string): string[] => [...text.matchAll(PATCH_PATH)].map((m) => m[1]!.trim()).filter((p) => p !== "/dev/null");
+const patchPaths = (text: string): string[] => [...text.matchAll(PATCH_PATH)].map((m) => (m[1] ?? "").trim()).filter((p) => p !== "/dev/null");
 
-function fileVerdict(tool: string, input: unknown, cwd: string): { verdict: Verdict; detail: string } | undefined {
-	const paths = tool === "patch" ? patchPaths(str(input, "patchText") ?? "") : [str(input, "path")].filter((p) => p !== undefined);
+/** What is risky about a tool call, and the command or path to show for it. */
+type Risk = { readonly verdict: Verdict; readonly detail: string };
+
+function fileRisk({ tool, input }: ToolCall, cwd: string): Risk | undefined {
+	const paths =
+		tool === "patch"
+			? Option.match(decodePatch(input), { onNone: () => [], onSome: ({ patchText }) => patchPaths(patchText) })
+			: Option.match(decodePath(input), { onNone: () => [], onSome: (file) => [file.path] });
 	const path = paths.find((p) => isSecretPath(p, cwd));
 	if (!path) return undefined;
 	const exists = existsSync(resolve(cwd, expandHome(path)));
@@ -57,8 +71,18 @@ function fileVerdict(tool: string, input: unknown, cwd: string): { verdict: Verd
 	return { detail: path, verdict: { action: "ask", reason: `${exists ? "edits" : "creates"} the secret file ${path}` } };
 }
 
+function riskOf(call: ToolCall, root: string): Risk | undefined {
+	if (call.tool === "shell") {
+		const command = commandOf(call);
+		const workdir = Option.match(decodeWorkdir(call.input), { onNone: () => ".", onSome: (input) => input.workdir });
+		const verdict = riskyBash(command, resolve(root, workdir));
+		return verdict && { verdict, detail: command };
+	}
+	return call.tool === "write" || call.tool === "edit" || call.tool === "patch" ? fileRisk(call, root) : undefined;
+}
+
 /** Why it asks, and in a longer command which lines to look at. */
-function explain(verdict: Verdict, detail: string): string {
+function explain({ verdict, detail }: Risk): string {
 	const lines = commandLines(detail, verdict.findings);
 	const risky = lines.length > 1 ? lines.filter((l) => l.risky).map((l) => `\nline ${l.number}: ${l.text}`) : [];
 	return `secret-guard: this ${verdict.reason}${risky.join("")}`;
@@ -66,67 +90,76 @@ function explain(verdict: Verdict, detail: string): string {
 
 export default Plugin.define({
 	id: "dotfiles.secret-guard",
-	async setup(ctx) {
+	effect: Effect.fn("secretGuard")(function* (ctx) {
 		const root = ctx.location.directory;
+		const known = yield* Effect.sync(() => loadKnown());
 
-		await ctx.tool.hook("execute.before", async (event) => {
-			let found: { verdict: Verdict; detail: string } | undefined;
-			if (event.tool === "shell") {
-				const command = str(event.input, "command") ?? "";
-				const verdict = riskyBash(command, resolve(root, str(event.input, "workdir") ?? "."));
-				found = verdict && { verdict, detail: command };
-			} else if (event.tool === "write" || event.tool === "edit" || event.tool === "patch") {
-				found = fileVerdict(event.tool, event.input, root);
-			}
-			if (!found) return;
-			// A thrown error rejects this one call; the model sees the message.
-			if (found.verdict.action === "block") throw new Error(`BLOCKED by secret-guard: this ${found.verdict.reason}.`);
-			// No `save`, so "always" stores nothing and the next risky call asks again.
-			await ctx.permission.assert({
-				sessionID: event.sessionID,
-				agent: event.agent,
-				source: { type: "tool", messageID: event.messageID, id: event.id },
-				action: ACTION,
-				resources: [found.detail],
-				metadata: { reason: explain(found.verdict, found.detail) },
-			});
-		});
+		// A Tool.Error rejects this one call; the model sees the message. A check that breaks rejects it too.
+		yield* ctx.tool.hook(
+			"execute.before",
+			Effect.fnUntraced(function* (event) {
+				const risk = yield* Effect.try({
+					try: () => riskOf(event, root),
+					catch: (error) => new Tool.Error({ message: `BLOCKED: secret-guard could not check this call: ${String(error)}`, error }),
+				});
+				if (!risk) return;
+				if (risk.verdict.action === "block") return yield* new Tool.Error({ message: `BLOCKED by secret-guard: this ${risk.verdict.reason}.` });
+				// No `save`, so "always" stores nothing and the next risky call asks again.
+				yield* ctx.permission.assert({
+					sessionID: event.sessionID,
+					agent: event.agent,
+					source: { type: "tool", messageID: event.messageID, id: event.id },
+					action: ACTION,
+					resources: [risk.detail],
+					metadata: { reason: explain(risk) },
+				});
+			}),
+		);
 
 		// A `*` allow rule (or no rule) would otherwise let the assert above pass silently.
 		// An explicit deny never reaches this hook, so it still wins.
-		await ctx.permission.hook("evaluate", (event) => {
-			if (event.action !== ACTION) return;
-			if (event.effect === "allow") event.effect = "ask";
-			event.message = String(event.metadata?.reason ?? "secret-guard: this command may expose a secret");
-		});
+		yield* ctx.permission.hook("evaluate", (event) =>
+			Effect.sync(() => {
+				if (event.action !== ACTION) return;
+				if (event.effect === "allow") event.effect = "ask";
+				event.message = String(event.metadata?.reason ?? "secret-guard: this command may expose a secret");
+			}),
+		);
 
-		await ctx.tool.hook("execute.after", (event) => {
-			if (event.status !== "completed") return;
-			const op = event.tool === "shell" && usesOp(str(event.input, "command"));
-			const masked = maskDeep({ content: event.result.content, output: event.result.output }, { known, op });
-			if (masked.count > 0) event.result = { ...event.result, ...masked.value };
-		});
+		yield* ctx.tool.hook("execute.after", (event) =>
+			Effect.sync(() => {
+				if (event.status !== "completed") return;
+				const op = event.tool === "shell" && usesOp(commandOf(event));
+				const masked = maskDeep({ content: event.result.content, output: event.result.output }, { known, op });
+				if (masked.count > 0) event.result = { ...event.result, ...masked.value };
+			}),
+		);
 
-		await ctx.session.hook("prompt", (event) => {
-			const masked = maskText(event.prompt.text, { known });
-			if (masked.count > 0) event.prompt.text = masked.text;
-		});
+		yield* ctx.session.hook("prompt", (event) =>
+			Effect.sync(() => {
+				const masked = maskText(event.prompt.text, { known });
+				if (masked.count > 0) event.prompt.text = masked.text;
+			}),
+		);
 
 		// Fails open, as Pi does: a bug here must not stop every request. A hit means an
 		// earlier layer missed something, and the stored session may still hold the value.
-		const lastCheck = (event: { system: unknown[]; messages: unknown[] }) => {
-			try {
-				const masked = maskDeep({ system: event.system, messages: event.messages }, { known });
-				if (masked.count === 0) return;
-				event.system = masked.value.system;
-				event.messages = masked.value.messages;
-				console.warn(`secret-guard masked ${masked.count} secret(s) in an outgoing request that no earlier check caught`);
-			} catch (err) {
-				console.error("secret-guard could not check the outgoing request:", err);
-			}
-		};
-		for (const kind of ["context", "compaction", "generate", "title"] as const) {
-			await ctx.session.hook(kind, lastCheck as (event: unknown) => void);
-		}
-	},
+		const lastCheck = <S, M>(event: { system: S[]; messages: M[] }): Effect.Effect<void> =>
+			Effect.try({
+				try: () => maskDeep({ system: event.system, messages: event.messages }, { known }),
+				catch: (cause) => new RequestNotChecked({ cause }),
+			}).pipe(
+				Effect.flatMap((masked) => {
+					if (masked.count === 0) return Effect.void;
+					event.system = masked.value.system;
+					event.messages = masked.value.messages;
+					return Effect.logWarning(`secret-guard masked ${masked.count} secret(s) in an outgoing request that no earlier check caught`);
+				}),
+				Effect.catchTag("RequestNotChecked", ({ cause }) => Effect.logError("secret-guard could not check the outgoing request:", cause)),
+			);
+		yield* ctx.session.hook("context", lastCheck);
+		yield* ctx.session.hook("compaction", lastCheck);
+		yield* ctx.session.hook("generate", lastCheck);
+		yield* ctx.session.hook("title", lastCheck);
+	}),
 });

@@ -5,12 +5,13 @@
 // those from the package default, and they carry a load-bearing theme include we
 // must not replace. So we don't own the file — we append one include line to it
 // and re-apply after a refresh.
+import { TaggedError } from "better-result"
 import { printError } from "./ui.ts"
 
 export type Markers = { begin: string; end: string }
 
 /** Markers we cannot pair up. Stripping such a file would delete lines the user wrote. */
-export class ManagedBlockError extends Error {}
+export class ManagedBlockError extends TaggedError("ManagedBlockError")<{ message: string }>() {}
 
 export const markersFor = (name: string): Markers => ({
   begin: `# >>> dotfiles managed ${name} >>>`,
@@ -30,9 +31,9 @@ export function stripManagedBlock(config: string, markers: readonly Markers[]): 
     if (open !== null) {
       if (line === open.end) open = null
       else if (markers.some((m) => m.begin === line || m.end === line)) {
-        throw new ManagedBlockError(
-          `line ${index + 1}: "${line}" is inside the block opened on line ${open.line}`,
-        )
+        throw new ManagedBlockError({
+          message: `line ${index + 1}: "${line}" is inside the block opened on line ${open.line}`,
+        })
       }
       continue
     }
@@ -44,7 +45,7 @@ export function stripManagedBlock(config: string, markers: readonly Markers[]): 
     out.push(line)
   }
   if (open !== null) {
-    throw new ManagedBlockError(`line ${open.line}: block is never closed by "${open.end}"`)
+    throw new ManagedBlockError({ message: `line ${open.line}: block is never closed by "${open.end}"` })
   }
   return out.join("\n")
 }
