@@ -175,6 +175,8 @@ home*/.omp/agent/extensions/*
 #     The `skills` link inside it is placed by `dotfiles skills`, not by stow.
 home*/.claude/*
 !home*/.claude/settings.json
+#     ccusage looks for its config here.
+!home*/.claude/ccusage.json
 !home*/.claude/commands/
 home*/.claude/commands/*
 !home*/.claude/commands/zed.md
