@@ -1,0 +1,37 @@
+{
+  // Our agent extensions. The paths stay out of the root tsconfig.json: bun follows that one at
+  // runtime, and would load these types instead of the packages.
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    // What a project named in "references" must have. Nothing is ever built.
+    "composite": true,
+    "noEmit": false,
+    "emitDeclarationOnly": true,
+    "outDir": "./node_modules/.types",
+    "rootDir": "../..",
+    "typeRoots": ["../../node_modules/@types"],
+    "paths": {
+      "effect": ["../../node_modules/effect/dist/index.d.ts"],
+      "@earendil-works/pi-coding-agent": ["./node_modules/@earendil-works/pi-coding-agent/dist/index.d.ts"],
+      "@opencode/plugin/effect": ["./node_modules/@opencode/plugin/dist/effect/index.d.ts"],
+      "@opencode/plugin/tui": ["./node_modules/@opencode/plugin/dist/tui/index.d.ts"]
+    },
+    "plugins": [
+      // Options for the effecttsgo/* rules, which Oxlint runs.
+      { "name": "@effect/language-service", "diagnostics": false, "effectFn": ["span", "inferred-span", "suggested-span"] }
+    ]
+  },
+  "include": [
+    "../../home/.claude/hooks/*.ts",
+    "../../home/.config/secret-guard/*.ts",
+    "../../home/.config/opencode/plugins/*/*.ts",
+    "../../home/.omp/agent/extensions/*.ts",
+    "../../home/.pi/agent/lib/*.ts",
+    "../../home/.pi/agent/extensions/*.ts"
+  ],
+  "exclude": [
+    // Other projects' extensions.
+    "../../home/.pi/agent/extensions/git-interceptor.ts",
+    "../../home/.pi/agent/extensions/herdr-agent-state.ts"
+  ]
+}

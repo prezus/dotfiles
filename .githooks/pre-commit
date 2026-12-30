@@ -1,5 +1,11 @@
 #!/bin/sh
-# Scans what is staged for secrets and private network details.
+# Scans what is staged for secrets and private network details, then lints the staged TypeScript.
 # shellcheck source-path=SCRIPTDIR source=lib.sh
 . "$(dirname -- "$0")/lib.sh"
 scan --pre-commit --staged
+
+files=$(git diff --cached --name-only --diff-filter=ACMR -- 'src/*.ts' 'src/*.tsx' 'home/*.ts' 'home/*.tsx')
+[ -n "$files" ] || exit 0
+printf '%s\n' "$files" | tr '\n' '\0' | (cd "$root" && xargs -0 tools/oxlint/lint.sh --no-error-on-unmatched-pattern) && exit 0
+printf '\n%s: blocked — fix the lint errors above (bun run lint).\n' "$hook" >&2
+exit 1

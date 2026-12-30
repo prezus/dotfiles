@@ -44,12 +44,34 @@ function isTestFrameworkObject(
     }
     const source = definition.parent.source.value;
     const name = importedName(definition.node);
-    return (source === "vitest" && name === "vi") || (source === "@jest/globals" && name === "jest");
+    return (
+      (source === "vitest" && name === "vi") ||
+      (source === "@jest/globals" && name === "jest") ||
+      (source === "bun:test" && (name === "vi" || name === "jest"))
+    );
   });
+}
+
+/** Local addition: bun mocks modules with `mock.module(...)`, where `mock` alone is an ordinary spy. */
+function isBunMock(sourceCode: SourceCode, expression: ESTree.Expression): boolean {
+  if (expression.type !== "Identifier") return false;
+  return (
+    resolveVariable(sourceCode, expression)?.defs.some(
+      (definition) =>
+        definition.type === "ImportBinding" &&
+        definition.parent?.type === "ImportDeclaration" &&
+        definition.parent.source.value === "bun:test" &&
+        importedName(definition.node) === "mock",
+    ) ?? false
+  );
 }
 
 function moduleMockCall(sourceCode: SourceCode, callee: ESTree.Expression): boolean {
   if (!("property" in callee) || !("object" in callee) || !("computed" in callee)) return false;
+  if (isBunMock(sourceCode, callee.object)) {
+    const { property } = callee;
+    return property.type === "Identifier" ? property.name === "module" : property.type === "Literal" && property.value === "module";
+  }
   if (!isTestFrameworkObject(sourceCode, callee.object)) return false;
   const property = callee.property;
   const method = callee.computed

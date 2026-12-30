@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Oxlint with our own rules, in any folder: `oxlint` checks the current one, `oxlint PATH…` those.
+#
+# It uses the Oxlint and the rules in the dotfiles repo (tools/oxlint), whatever the project has
+# installed or configured. A project's own `lint` script finds its own Oxlint first, so it is not
+# affected. Code that imports Effect also gets the Effect rules.
+set -euo pipefail
+
+self=$(realpath "${BASH_SOURCE[0]}")
+dotfiles=${self%/home/.local/bin/oxlint}
+tools=$dotfiles/tools/oxlint
+
+repo=$(git rev-parse --show-toplevel 2>/dev/null) || repo=$PWD
+# The dotfiles have a few exceptions of their own.
+[ "$(realpath "$repo")" != "$(realpath "$dotfiles")" ] || { cd "$repo"; exec "$tools/lint.sh" "$@"; }
+
+rules=base
+if git -C "$repo" grep -qE "from ['\"]effect(/|['\"])" -- '*.ts' '*.tsx' '*.mts' 2>/dev/null; then rules=effect; fi
+
+# Oxlint runs in our folder, so that it is ours that is found. Paths have to be absolute for that.
+args=()
+paths=0
+for arg in "$@"; do
+    if [ -e "$arg" ]; then
+        args+=("$(realpath "$arg")")
+        paths=1
+    else
+        args+=("$arg")
+    fi
+done
+[ "$paths" = 1 ] || args+=("$(realpath .)")
+
+bun install --cwd "$tools" --frozen-lockfile --ignore-scripts --silent
+cd "$tools"
+exec node_modules/.bin/effect-tsgo oxlint --type-aware -c "rules/$rules.json" "${args[@]}"

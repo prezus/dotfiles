@@ -19,5 +19,7 @@
     "noUncheckedIndexedAccess": true,
     "noImplicitOverride": true
   },
-  "include": ["src/**/*", "home/.config/secret-guard/**/*"]
+  "include": ["src/**/*", "home/.config/secret-guard/**/*"],
+  // The extensions, for tools that look types up from here (Oxlint).
+  "references": [{ "path": "./tools/oxlint" }]
 }

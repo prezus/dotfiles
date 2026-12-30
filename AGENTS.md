@@ -56,7 +56,8 @@ dotfiles/
 │   ├── cargo.txt go.txt      # crates + go tools, BOTH platforms (`dotfiles lang-tools`)
 │   ├── pwsh.txt              # PowerShell modules (PSGallery, CurrentUser scope) — macOS only, same command
 │   └── bun-global.txt        # JS-only global CLIs with no native package
-├── .githooks/ .gitleaks.toml # secret scan on commit + push — see GIT WORKFLOW
+├── tools/oxlint/             # linter, its rules, and the types extensions are checked against — see LINTING
+├── .githooks/ .gitleaks.toml # secret scan on commit + push, lint on commit — see GIT WORKFLOW
 ├── AGENTS.md README.md INSTALL.md   # this file + human docs + dotfiles spec
 └── .gitignore
 ```
@@ -96,7 +97,10 @@ dotfiles/
 | Something that differs per Linux distro | `home-omarchy/` or `home-cachyos/`; packages in `packages/omarchy.txt`, `cachyos.txt`, `cachyos-aur.txt` |
 | A skill | edit in **`~/Projects/skills`** (separate repo); vendored syncs happen there too (its `VENDORING.md`) |
 | Pi agent config / plugins | `home/.pi/agent/`; plugins: `dotfiles pi {install,status,update,verify}` |
-| Agent secret guardrails (what agents may run, what gets masked before the model sees it) | `home/.config/secret-guard/guard.ts` — the rules, shared by every agent; adapters only wire them in (Pi: `home/.pi/agent/extensions/secret-guard.ts`; which also asks in a floating Rex window, `rex.ts` + `window.ts` beside the rules; OpenCode: `home/.config/opencode/plugins/secret-guard/`, a v2 plugin the server autoloads from `plugins/` — listing it in `opencode.json` too loads it twice; it covers the Claude Agent provider too). Claude Code has no adapter yet, only the `git worktree add` rule. Values to mask by value: `bun ~/.config/secret-guard/learn.ts` (hashes only, in `~/.local/state/secret-guard/`). Tests: `bun run test` |
+| Our own agent extensions (Pi, omp, OpenCode) | Written with Effect 4 (`home/.pi/README.md` → Extensions). `effect` is pinned in `package.json` to the version OpenCode gives its plugins. The rules in `secret-guard/guard.ts` and `known.ts` stay plain functions: Claude Code's hook loads them on matching Bash calls |
+| Which agents `ccusage` counts | `home/.claude/ccusage.json` (where ccusage looks for it). It finds most agents itself, but not omp, which is listed there as a `pi` store |
+| omp (oh-my-pi) extensions | `home/.omp/agent/extensions/` — omp loads Pi extensions but never scans `~/.pi`, so share one with a one-line re-export (`zed.ts`). Everything else in `~/.omp` is runtime state (credentials, sessions), ignored by default; un-ignore each new file in `.gitignore` |
+| Agent secret guardrails (what agents may run, what gets masked before the model sees it) | `home/.config/secret-guard/guard.ts` — the rules, shared by every agent; adapters only wire them in (Pi: `home/.pi/agent/extensions/secret-guard.ts`; which also asks in a floating Rex window, `rex.ts` + `window.ts` beside the rules; OpenCode: `home/.config/opencode/plugins/secret-guard/`, a v2 plugin the server autoloads from `plugins/` — listing it in `opencode.json` too loads it twice; it covers the Claude Agent provider too). Claude Code has no full adapter, only a hook for what is blocked outright (`git worktree add`, calling `op`). Values to mask by value: `bun ~/.config/secret-guard/learn.ts` (hashes only, in `~/.local/state/secret-guard/`). Tests: `bun run test` |
 | OpenCode default model, subagents (`general`, `explore`, `reviewer`) and when to use them | `home/.config/opencode/opencode.json` (models, permissions) + `delegation.md` beside it (the rules, loaded via `instructions`). Don't add a global `~/.config/opencode/AGENTS.md`: OpenCode then stops reading `~/.claude/CLAUDE.md` |
 | Remote MCP servers for every agent | `home/.pi/agent/mcp.json` is the manifest (Pi reads it via stow); `dotfiles mcp install` mirrors its bare-URL entries into Claude Code (user scope) and Codex, whose configs are untracked. Entries with `headers`/`oauth`/`env`/`command` are refused, since the repo is public; sign-in stays per client. `executor` (`executor.decepticon.io`) is the one gateway: hosted tools are added there, not per client |
 | Firecrawl (scrape, crawl, map for agents) | the `firecrawl-local` CLI, not MCP: `packages/cargo.txt` installs it, the `firecrawl-local` skill in `~/Projects/skills` tells agents how to use it. Firecrawl Cloud is off: `FIRECRAWL_CLOUD=off` in `home/.config/fish/conf.d/env.fish`, and in the skill's commands for agents that don't run through fish. Don't run `firecrawl-local init`: it adds an MCP server to every client |
@@ -138,6 +142,31 @@ dotfiles/
 - **A block is a finding, not an obstacle.** Remove the value. Allowlist a path in
   `.gitleaks.toml` only when the file can't work without it (as with
   `config/resolver/`), and say so in the commit.
+
+## LINTING
+
+Our rules are global: `oxlint` (`home/.local/bin/oxlint`) runs them in any folder, with the Effect rules
+where the code imports Effect. It ignores the project's own Oxlint and config, and the project's `lint`
+script ignores it. Everything is an error, never a warning.
+
+In this repo, `bun run lint` (or `oxlint`) also type-checks `src/` and our agent extensions, in under a
+second; the pre-commit hook runs it on the staged TypeScript.
+
+- **Where things are.** The global rules: `tools/oxlint/rules/` (`base.json`, `effect.json`); this repo's
+  exceptions: `.oxlintrc.json`. Tools and the Pi/OpenCode types: `tools/oxlint/`, with its own
+  `package.json`, so machines that only run the extensions don't install them.
+- **Don't put the rules in `~/.oxlintrc.json`**, though Oxlint would find it there: every project
+  without a config of its own would then fail with "Unknown plugin", since only the Effect build of
+  Oxlint knows those rules.
+- **Whose rules.** `effecttsgo/*` is Effect's own checker, with the severities Julius Marminge uses in
+  T3 Code; `t3code/*` are his custom rules, copied unchanged (MIT). `anti-slop/*` is dmmulroy's:
+  no `unknown`/`object` inputs, no unexplained casts, no faked modules in tests (extended here to
+  bun's `mock.module`).
+- **Off on purpose:** rules that need Effect's platform package or a T3 Code service, their import
+  naming, and their 4-line comment limit. Outside Effect code, `console`, `Date` and timers are fine.
+- **Exceptions need a reason:** `// oxlint-disable-next-line <rule> -- why`. An unused one is an error.
+- **Upgrading:** `@effect/tsgo` supports only certain versions of Oxlint, tsgolint and TypeScript
+  (listed in its README), so move them together. Pi's and OpenCode's types follow the installed versions.
 
 ## PLATFORMS
 
@@ -299,7 +328,7 @@ sequences when piped.
 - **In `src/`, `src/tui/` is the only OpenTUI-aware code**, plus `commands/doctor/view.tsx`. OpenTUI is
   pre-1.0 and pinned exactly; `checks.ts` and the rest of the data layer import none of it,
   so a breaking bump touches one directory.
-- **Tests:** Run `blood test` in `cli/`, `bun run test` and `bun run typecheck` yourself; this single-user repo has
+- **Tests:** Run `blood test` in `cli/`, `bun run test` and `bun run lint` yourself; this single-user repo has
   no CI. Do not add tests by default. Add one for a reproduced regression, a destructive
   operation, an external contract, or a non-obvious invariant that types cannot express.
   Prefer one integration path over exhaustive unit examples. Do not test trivial formatting,
