@@ -15,7 +15,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "input=$(cat); case \"$input\" in *worktree*) printf '%s' \"$input\" | bun \"$HOME/.claude/hooks/worktree-guard.ts\" ;; esac",
+            "command": "input=$(cat); case \"$input\" in *worktree*|*op\\ *) printf '%s' \"$input\" | bun \"$HOME/.claude/hooks/worktree-guard.ts\" ;; esac",
             "timeout": 10
           }
         ]

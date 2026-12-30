@@ -71,9 +71,8 @@ Their tool hooks also see the calls a codemode script makes.
   `write` over an existing secret file. Asks first before bash that touches secret files,
   dumps the environment, prints a token, or destroys work (`reset --hard`, `clean -f`,
   force-push, `rm -rf ~`); with no UI (print mode, subagents) "ask" means blocked.
-  1Password secrets may be *injected* (`op run`, `-o <file>`, piped into a consumer) but never
-  *printed*: `op read`/`inject` to stdout, `--reveal`, `--otp` and `--format json` are blocked.
-  Vault writes ask first; prefer `--generate-password` so the agent never holds the value.
+  Calling 1Password's `op` is blocked, however it is used: agents go through
+  `bloodpact`, which runs only commands a person approved.
 - **`git-interceptor.ts`** (dmmulroy). Blocks `--no-verify`, and sets `GIT_EDITOR=true` so git
   never opens an editor the agent cannot close.
 - **`pi-cloak/` + `cloak.json`** (dmmulroy). Masks values in files the agent `read`s, by path
