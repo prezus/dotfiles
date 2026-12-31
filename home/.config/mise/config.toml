@@ -9,7 +9,7 @@ idiomatic_version_file_enable_tools = ["node"]
 # exception: track their releases on the day they ship. Everything else stays held.
 # (macOS installs Claude Code from the claude-code@latest cask, already the
 # newest channel; this entry covers Linux, where mise installs it.)
-minimum_release_age_excludes = ["claude", "opencode", "pi"]
+minimum_release_age_excludes = ["claude", "oh-my-pi", "opencode", "pi"]
 
 [tools]
 # For Blood projects. The dotfiles CLI ignores this copy: it is built with the
@@ -27,5 +27,7 @@ lua = "5.1.5"
 # on any machine that hasn't installed it yet. An exact version skips the hold.
 # Go back to "26" once `mise latest node@26` returns 26.15.1 or newer.
 node = "26.15.1"
+# omp. macOS gets it from Homebrew (can1357/tap), which ships releases the same day.
+oh-my-pi = { version = "latest", os = ["linux"] }
 opencode = "latest"
 pi = "latest"

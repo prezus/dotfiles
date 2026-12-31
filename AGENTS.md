@@ -289,9 +289,13 @@ sequences when piped.
   two installs means PATH order decides which Pi runs, and the stale one wins silently.
   mise resolves `latest` once, at install; `dotfiles update` → Language tools runs
   `mise upgrade` so it doesn't freeze.
-- **Claude Code, Pi and OpenCode track releases the day they ship.** mise holds back releases
+- **omp always runs its latest release, on both machines.** Homebrew (`can1357/tap/omp`) on
+  macOS, mise on Linux. `dotfiles update` → Language tools then runs `home/.local/bin/omp-update`:
+  omp's plugins, and on scourge the omp-cloud server through its own updater, unless cloud agents
+  are working. Don't pin any of them; decepticon.io's `infra/scourge` only installs omp-cloud.
+- **Claude Code, Pi, omp and OpenCode track releases the day they ship.** mise holds back releases
   younger than 24h (`minimum_release_age`); `minimum_release_age_excludes` in
-  `home/.config/mise/config.toml` exempts `claude`, `pi` and `opencode` only, so the next
+  `home/.config/mise/config.toml` exempts `claude`, `pi`, `oh-my-pi` and `opencode` only, so the next
   `mise upgrade` takes them at once. On macOS Claude Code is the `claude-code@latest`
   cask, which is already the newest channel. Add another tool to the list only when
   something needs it ahead; everything else keeps the hold.
