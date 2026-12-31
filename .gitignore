@@ -57,6 +57,8 @@ node_modules/
 *.log
 # Installer-managed binary (currently >100 MB; GitHub rejects files over 100 MB)
 home*/.local/bin/plannotator
+# Linked by omp-cloud's setup through the folded ~/.local/bin (decepticon.io infra/scourge)
+home*/.local/bin/omp-cloud
 # Written by Plannotator's installer through the folded ~/.plannotator link; config.json stays tracked
 home*/.plannotator/install-flags.json
 # Installer-managed fx coding agent; native packages are tracked in manifests.
