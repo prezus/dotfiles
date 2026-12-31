@@ -17,7 +17,7 @@ pub fn update_tasks(m: Machine) -> Vec<UpdateTask> {
             title: if mac { "Homebrew" } else { "pacman" },
             description: if mac { "brew update && brew upgrade" } else { "yay -Syu (repos + AUR)" },
         },
-        UpdateTask { id: "extras", title: "Language tools", description: "mise, omp plugins + omp-cloud, rustup, cargo, go, bun, fisher, pwsh modules" },
+        UpdateTask { id: "extras", title: "Language tools", description: "mise, omp plugins, rustup, cargo, go, bun, fisher, pwsh modules" },
         UpdateTask { id: "stow", title: "Re-stow", description: "re-symlink home/ → $$HOME" },
         UpdateTask { id: "pi", title: "Pi plugins", description: "review and advance tracked plugin pins", by_default: false },
     ]
@@ -45,10 +45,9 @@ priv fn update_extras(m: Machine) -> StepOutcome needs { Vars, Screen, std.sys.F
         info("mise upgrade...")
         if Screen.run(["mise", "upgrade"], "", false) != 0 { failed.push("mise") }
     }
-    // after mise and Homebrew, which upgrade omp itself
-    if has_command("omp-update") {
-        info("omp plugins and omp-cloud...")
-        if Screen.run(["omp-update"], "", false) != 0 { failed.push("omp") }
+    if has_command("omp") {
+        info("omp plugin upgrade...")
+        if Screen.run(["omp", "plugin", "upgrade"], "", false) != 0 { failed.push("omp") }
     }
     if has_command("rustup") {
         info("rustup update...")

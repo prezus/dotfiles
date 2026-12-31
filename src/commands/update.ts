@@ -35,7 +35,7 @@ export const UPDATE_TASKS: UpdateTask[] = [
   {
     id: "extras",
     title: "Language tools",
-    description: "mise, omp plugins + omp-cloud, rustup, cargo, go, bun, fisher, pwsh modules",
+    description: "mise, omp plugins, rustup, cargo, go, bun, fisher, pwsh modules",
     default: true,
   },
   { id: "stow", title: "Re-stow", description: "re-symlink home/ → $HOME", default: true },
@@ -76,10 +76,9 @@ export async function updateExtras(runtime: UpdateRuntime = defaultUpdateRuntime
     printInfo("mise upgrade...")
     await runOne("mise", ["mise", "upgrade"])
   }
-  // After mise and Homebrew, which upgrade omp itself.
-  if (await runtime.commandExists("omp-update")) {
-    printInfo("omp plugins and omp-cloud...")
-    await runOne("omp", ["omp-update"])
+  if (await runtime.commandExists("omp")) {
+    printInfo("omp plugin upgrade...")
+    await runOne("omp", ["omp", "plugin", "upgrade"])
   }
   if (await runtime.commandExists("rustup")) {
     printInfo("rustup update...")
