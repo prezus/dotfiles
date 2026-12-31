@@ -166,6 +166,7 @@ home*/.omp/agent/*
 !home*/.omp/agent/extensions/
 home*/.omp/agent/extensions/*
 !home*/.omp/agent/extensions/zed.ts
+!home*/.omp/agent/extensions/agent-lab.js
 
 # ─── Claude Code config ─────────────────────────────────────────────
 #     ~/.claude is Claude Code's runtime home — auth, sessions, history,
