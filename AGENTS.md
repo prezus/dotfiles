@@ -290,8 +290,8 @@ sequences when piped.
   mise resolves `latest` once, at install; `dotfiles update` → Language tools runs
   `mise upgrade` so it doesn't freeze.
 - **omp always runs its latest release, on both machines.** Homebrew (`can1357/tap/omp`) on
-  macOS, mise on Linux; `dotfiles update` also runs `omp plugin upgrade`. The omp-cloud server on
-  scourge updates itself (decepticon.io `infra/scourge`). Don't pin any of them.
+  macOS, mise on Linux. `dotfiles update` → Language tools also upgrades omp's plugins and, on
+  scourge, the omp-cloud server (`omp-cloud update`). Don't pin any of them.
 - **Claude Code, Pi, omp and OpenCode track releases the day they ship.** mise holds back releases
   younger than 24h (`minimum_release_age`); `minimum_release_age_excludes` in
   `home/.config/mise/config.toml` exempts `claude`, `pi`, `oh-my-pi` and `opencode` only, so the next

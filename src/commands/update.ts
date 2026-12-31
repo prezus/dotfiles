@@ -35,7 +35,7 @@ export const UPDATE_TASKS: UpdateTask[] = [
   {
     id: "extras",
     title: "Language tools",
-    description: "mise, omp plugins, rustup, cargo, go, bun, fisher, pwsh modules",
+    description: "mise, omp plugins, omp-cloud, rustup, cargo, go, bun, fisher, pwsh modules",
     default: true,
   },
   { id: "stow", title: "Re-stow", description: "re-symlink home/ → $HOME", default: true },
@@ -79,6 +79,14 @@ export async function updateExtras(runtime: UpdateRuntime = defaultUpdateRuntime
   if (await runtime.commandExists("omp")) {
     printInfo("omp plugin upgrade...")
     await runOne("omp", ["omp", "plugin", "upgrade"])
+  }
+  // The server, on scourge only. `apply` fails when there is nothing to install, so ask first.
+  if (await runtime.commandExists("omp-cloud")) {
+    printInfo("omp-cloud update...")
+    await runOne("omp-cloud", ["omp-cloud", "update"])
+    if ((await runtime.probe(["omp-cloud", "update"])).stdout.includes("state: ready")) {
+      await runOne("omp-cloud", ["omp-cloud", "update", "apply"])
+    }
   }
   if (await runtime.commandExists("rustup")) {
     printInfo("rustup update...")
