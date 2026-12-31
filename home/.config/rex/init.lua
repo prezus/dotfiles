@@ -26,6 +26,9 @@ rex.action({
 
 require("splits")
 
+-- omp sessions come back after a Rex server restart, like Claude Code's and pi's.
+require("omp-resume")
+
 -- "Transfer pi Session to Host…" (and pi's /transfer): moves a pi session with its
 -- working tree to another Rex host, e.g. scourge, where it outlives this Mac.
 -- Copied from dmmulroy/.dotfiles; see transfer_pi_session/README.md.
